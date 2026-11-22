@@ -96,9 +96,10 @@ def main():
     parser.add_argument("--omp-threads", type=int, default=1)
     args = parser.parse_args()
 
+    max_threads = os.cpu_count() or 12
     total_threads = args.workers * args.omp_threads
-    if total_threads > 4:
-        raise ValueError(f"Refusing to exceed 4-thread cap: workers={args.workers} * omp={args.omp_threads} = {total_threads}")
+    if total_threads > max_threads:
+        raise ValueError(f"Refusing to exceed {max_threads}-thread cap: workers={args.workers} * omp={args.omp_threads} = {total_threads}")
 
     args.campaign_dir.mkdir(parents=True, exist_ok=True)
     sys.path.insert(0, str(DEMGEN_ROOT / "src" / "utilities"))
