@@ -81,7 +81,8 @@ class PackingCharacterizationSingle(PackingCharacterization):
 
         seed_file_name_list = ['MaterialsDEM.json', 'inletPGDEM_FEM_boundary.mdpa']
         for seed_file_name in seed_file_name_list:
-            seed_file_path_and_name = os.path.join(self.ini_path, 'src', 'utilities','rem_seed_files', seed_file_name)
+            local_override = os.path.join(os.getcwd(), seed_file_name)
+            seed_file_path_and_name = local_override if os.path.exists(local_override) else os.path.join(self.ini_path, 'src', 'utilities','rem_seed_files', seed_file_name)
             aim_file_path_and_name = os.path.join(aim_path, seed_file_name)
             if os.path.exists(seed_file_path_and_name):
                 shutil.copyfile(seed_file_path_and_name, aim_file_path_and_name)

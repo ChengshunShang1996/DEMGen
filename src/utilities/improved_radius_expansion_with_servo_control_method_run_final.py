@@ -141,6 +141,133 @@ class DEMAnalysisStageWithFlush(DEMAnalysisStage):
         self.ZeroFrictionPhase = False
         self.zero_friction_phase_counter = 0
         self.convergence_data_count = 5
+        self.phase_b_cycles = 0
+        self.step3_restore_state = None
+        self.servo_start_state = None
+        self.wall_t0 = time.perf_counter()
+
+    def ComputeTorqueUnbalancedRatio(self):
+        n_nodes = self.spheres_model_part.NumberOfNodes()
+        n_contacts = self.contact_model_part.NumberOfElements()
+        if n_nodes == 0 or n_contacts == 0:
+            return 0.0
+        sum_m_over_r_sq = 0.0
+        for node in self.spheres_model_part.Nodes:
+            r = node.GetSolutionStepValue(RADIUS)
+            if r > 0.0:
+                m = node.GetSolutionStepValue(PARTICLE_MOMENT)
+                sum_m_over_r_sq += (m[0]*m[0] + m[1]*m[1] + m[2]*m[2]) / (r * r)
+        sum_fc_sq = 0.0
+        for elem in self.contact_model_part.Elements:
+            fc = elem.GetValue(GLOBAL_CONTACT_FORCE)
+            sum_fc_sq += fc[0]*fc[0] + fc[1]*fc[1] + fc[2]*fc[2]
+        mean_fc_sq = sum_fc_sq / float(n_contacts)
+        if mean_fc_sq <= 0.0:
+            return 0.0
+        return math.sqrt((sum_m_over_r_sq / float(n_nodes)) / mean_fc_sq)
+
+    def ExportAcceptedSnapshot(self, stress_tensor):
+        serializer = KratosMultiphysics.FileSerializer("accepted_spheres", KratosMultiphysics.SerializerTraceType.SERIALIZER_NO_TRACE)
+        serializer.Save("SpheresPart", self.spheres_model_part)
+
+        n_nodes = self.spheres_model_part.NumberOfNodes()
+        node_ids = np.empty(n_nodes, dtype=np.int64)
+        positions = np.empty((n_nodes, 3), dtype=np.float64)
+        radii = np.empty(n_nodes, dtype=np.float64)
+        velocities = np.empty((n_nodes, 3), dtype=np.float64)
+        angular_velocities = np.empty((n_nodes, 3), dtype=np.float64)
+        particle_total_forces = np.empty((n_nodes, 3), dtype=np.float64)
+        particle_moments = np.empty((n_nodes, 3), dtype=np.float64)
+        id_to_idx = {}
+        for idx, node in enumerate(self.spheres_model_part.Nodes):
+            nid = int(node.Id)
+            id_to_idx[nid] = idx
+            node_ids[idx] = nid
+            positions[idx, 0] = node.X
+            positions[idx, 1] = node.Y
+            positions[idx, 2] = node.Z
+            radii[idx] = node.GetSolutionStepValue(RADIUS)
+            v = node.GetSolutionStepValue(VELOCITY)
+            velocities[idx, 0], velocities[idx, 1], velocities[idx, 2] = v[0], v[1], v[2]
+            w = node.GetSolutionStepValue(ANGULAR_VELOCITY)
+            angular_velocities[idx, 0], angular_velocities[idx, 1], angular_velocities[idx, 2] = w[0], w[1], w[2]
+            tf = node.GetSolutionStepValue(TOTAL_FORCES)
+            particle_total_forces[idx, 0], particle_total_forces[idx, 1], particle_total_forces[idx, 2] = tf[0], tf[1], tf[2]
+            pm = node.GetSolutionStepValue(PARTICLE_MOMENT)
+            particle_moments[idx, 0], particle_moments[idx, 1], particle_moments[idx, 2] = pm[0], pm[1], pm[2]
+
+        n_contacts = self.contact_model_part.NumberOfElements()
+        contact_pairs = np.empty((n_contacts, 2), dtype=np.int64)
+        contact_forces = np.empty((n_contacts, 3), dtype=np.float64)
+        for c_idx, elem in enumerate(self.contact_model_part.Elements):
+            geom = elem.GetGeometry()
+            contact_pairs[c_idx, 0] = id_to_idx[int(geom[0].Id)]
+            contact_pairs[c_idx, 1] = id_to_idx[int(geom[1].Id)]
+            fc = elem.GetValue(GLOBAL_CONTACT_FORCE)
+            contact_forces[c_idx, 0], contact_forces[c_idx, 1], contact_forces[c_idx, 2] = fc[0], fc[1], fc[2]
+
+        box_min = np.array([self.BoundingBoxMinX_update, self.BoundingBoxMinY_update, self.BoundingBoxMinZ_update], dtype=np.float64)
+        box_max = np.array([self.BoundingBoxMaxX_update, self.BoundingBoxMaxY_update, self.BoundingBoxMaxZ_update], dtype=np.float64)
+        np.savez_compressed(
+            "accepted_state.npz",
+            node_ids=node_ids,
+            positions=positions,
+            radii=radii,
+            velocities=velocities,
+            angular_velocities=angular_velocities,
+            particle_total_forces=particle_total_forces,
+            particle_moments=particle_moments,
+            contact_pairs=contact_pairs,
+            contact_forces=contact_forces,
+            box_min=box_min,
+            box_max=box_max,
+            box_size=(box_max - box_min),
+            stress_tensor=np.array(stress_tensor, dtype=np.float64),
+        )
+
+    def WriteRunSummary(self, status, stress_tensor, mean_stress, target_mean_stress, f_ub_cell, f_ub_sphere, m_ub_cell, mcn):
+        import json as _json
+        summary = {
+            "status": status,
+            "n_particles": int(self.spheres_model_part.NumberOfElements()),
+            "n_contacts": int(self.contact_model_part.NumberOfElements()),
+            "alpha_cell": float(self.final_packing_density),
+            "target_alpha": float(self.target_packing_density),
+            "alpha_residual": float(self.final_packing_density - self.target_packing_density),
+            "box_min": [float(self.BoundingBoxMinX_update), float(self.BoundingBoxMinY_update), float(self.BoundingBoxMinZ_update)],
+            "box_max": [float(self.BoundingBoxMaxX_update), float(self.BoundingBoxMaxY_update), float(self.BoundingBoxMaxZ_update)],
+            "box_size": [
+                float(self.BoundingBoxMaxX_update - self.BoundingBoxMinX_update),
+                float(self.BoundingBoxMaxY_update - self.BoundingBoxMinY_update),
+                float(self.BoundingBoxMaxZ_update - self.BoundingBoxMinZ_update),
+            ],
+            "stress_tensor": [[float(stress_tensor[i][j]) for j in range(3)] for i in range(3)],
+            "mean_stress": float(mean_stress),
+            "target_mean_stress": float(target_mean_stress),
+            "mean_stress_residual": float(mean_stress - target_mean_stress),
+            "f_ub_cell": float(f_ub_cell),
+            "f_ub_sphere": float(f_ub_sphere),
+            "m_ub_cell": float(m_ub_cell),
+            "normalized_kinetic_energy": float(self.normalized_kinematic_energy),
+            "mcn_global": float(mcn),
+            "phase_b_cycles": int(self.phase_b_cycles),
+            "step3_restore_state": self.step3_restore_state,
+            "servo_start_state": self.servo_start_state,
+            "sim_time": float(self.time),
+            "time_steps": int(self.spheres_model_part.ProcessInfo[TIME_STEPS]),
+            "wall_time_sec": float(time.perf_counter() - self.wall_t0),
+        }
+        try:
+            sys.path.insert(0, "/Users/guillermocasasgonzalez/repos/DEMGen/src/utilities")
+            import provenance_utils as _prov
+            prov = _prov.collect_provenance(pathlib.Path(os.getcwd()))
+            summary["provenance"] = prov
+            with open("provenance.json", "w") as _pf:
+                _json.dump(prov, _pf, indent=2)
+        except Exception as _exc:
+            summary["provenance_error"] = str(_exc)
+        with open("run_summary.json", "w") as _f:
+            _json.dump(summary, _f, indent=2)
 
     def ReadMaterialsFile(self):
         adapted_to_current_os_relative_path = pathlib.Path(self.DEM_parameters["solver_settings"]["material_import_settings"]["materials_filename"].GetString())
@@ -159,10 +286,7 @@ class DEMAnalysisStageWithFlush(DEMAnalysisStage):
         self.start_reset_velocity = True
 
     def SetAllParticleVelocityToZero(self):
-        for node in self.spheres_model_part.Nodes:
-            node.SetSolutionStepValue(VELOCITY_X, 0.0)
-            node.SetSolutionStepValue(VELOCITY_Y, 0.0)
-            node.SetSolutionStepValue(VELOCITY_Z, 0.0)
+        self.creator_destructor.ZeroAllParticleVelocities(self.spheres_model_part)
 
     #TODO: this should be moved to CPP, too expensive to calculate in python
     def GetGranularTemperature(self):
@@ -215,16 +339,6 @@ class DEMAnalysisStageWithFlush(DEMAnalysisStage):
 
         if not self.start_reset_velocity:
             super().OutputSolutionStep()
-        else:
-            self.post_utils.ComputeMeanVelocitiesInTrap("Average_Velocity.txt", self.time, self.graphs_path)
-            self.DEMFEMProcedures.PrintGraph(self.time)
-            self.DEMFEMProcedures.PrintBallsGraph(self.time)
-            self.DEMFEMProcedures.PrintAdditionalGraphs(self.time, self._GetSolver())
-            self.DEMEnergyCalculator.CalculateEnergyAndPlot(self.time)
-
-        self._GetSolver().PrepareElementsForPrinting()
-        if self.DEM_parameters["ContactMeshOption"].GetBool():
-            self._GetSolver().PrepareContactElementsForPrinting()
 
         if self.ZeroFrictionPhase and self.zero_friction_phase_counter == 100:
             self.zero_friction_phase_counter = 0
@@ -246,14 +360,20 @@ class DEMAnalysisStageWithFlush(DEMAnalysisStage):
             L_Y = self.BoundingBoxMaxY_update - self.BoundingBoxMinY_update
             L_Z = self.BoundingBoxMaxZ_update - self.BoundingBoxMinZ_update
             side_length = min(L_X, L_Y, L_Z)
+            max_length = max(L_X, L_Y, L_Z)
             center_x = 0.0
             center_y = 0.0
             center_z = 0.0
 
+            self.DEMEnergyCalculator.translational_kinematic_energy = self.DEMEnergyCalculator.SpheresEnergyUtil.CalculateTranslationalKinematicEnergy(self.spheres_model_part)
+            self.DEMEnergyCalculator.rotational_kinematic_energy = self.DEMEnergyCalculator.SpheresEnergyUtil.CalculateRotationalKinematicEnergy(self.spheres_model_part)
+            self.DEMEnergyCalculator.kinematic_energy = self.DEMEnergyCalculator.translational_kinematic_energy + self.DEMEnergyCalculator.rotational_kinematic_energy
             self.normalized_kinematic_energy = self.DEMEnergyCalculator.CalculateNormalizedKinematicEnergy()
-            measured_unbalanced_force = self.MeasureSphereForGettingPackingProperties((side_length/2), center_x, center_y, center_z, 'unbalanced_force')
+            f_ub_sphere = self.MeasureSphereForGettingPackingProperties((side_length/2), center_x, center_y, center_z, 'unbalanced_force')
+            f_ub_cell = self.MeasureSphereForGettingPackingProperties((10.0 * max_length), center_x, center_y, center_z, 'unbalanced_force')
+            measured_unbalanced_force = f_ub_cell
             with open("normalized_kinematic_energy.txt", 'a') as file:
-                file.write(str(self.time) + ' ' + str(self.normalized_kinematic_energy) + ' ' + str(measured_unbalanced_force) + '\n')
+                file.write(str(self.time) + ' ' + str(self.normalized_kinematic_energy) + ' ' + str(f_ub_cell) + ' ' + str(f_ub_sphere) + '\n')
 
             stress_tensor = self.MeasureSphereForGettingGlobalStressTensor()
             mean_stress = (stress_tensor[0][0] + stress_tensor[1][1] + stress_tensor[2][2])/3
@@ -269,80 +389,110 @@ class DEMAnalysisStageWithFlush(DEMAnalysisStage):
                     file.write(str(self.time) + ' ' + str(mean_stress) + ' ' + str(self.final_packing_density) + ' ' \
                                 + str(stress_tensor[0][0]) + ' ' + str(stress_tensor[1][1]) + ' ' + str(stress_tensor[2][2]) + ' ' + str(mcn) +'\n')
 
-                #TODO: this should be optional, not always output
-                '''
-                granular_temperature, max_granular_temperature = self.GetGranularTemperature()
-                with open("granular_temperature_0.txt", 'a') as file:
-                    file.write(str(self.time) + ' ' + str(granular_temperature) + ' ' + str(max_granular_temperature) + '\n')
-                '''
-
             self.measured_stress_list.append(mean_stress)
 
-            target_normal_stress = self.parameters["BoundingBoxServoLoadingSettings"]["BoundingBoxServoLoadingStress"].GetVector()
-            target_mean_stress = (target_normal_stress[0] + target_normal_stress[1] + target_normal_stress[2]) / 3
-
-            if target_mean_stress < self.minimum_mean_confining_stress:
-                target_mean_stress = self.minimum_mean_confining_stress
+            raw_target = self.parameters["BoundingBoxServoLoadingSettings"]["BoundingBoxServoLoadingStress"].GetVector()
+            target_normal_stress = [max(float(raw_target[i]), float(self.minimum_mean_confining_stress)) for i in range(3)]
+            target_mean_stress = (target_normal_stress[0] + target_normal_stress[1] + target_normal_stress[2]) / 3.0
 
             if not self.is_start_servo_control:
 
                 if self.start_reset_velocity:
 
-                    if (self.final_packing_density - self.target_packing_density) > self.tolerance_of_packing_density:
-                        print("The packing density is higher than the target packing density, the simulation will be terminated.")
-                        time.sleep(5)
-                        exit(0)
-
-                    if mean_stress < target_mean_stress: # (target stress, packing density) in the accessiable region
-                        for properties in self.spheres_model_part.Properties:
-                            for subproperties in properties.GetSubProperties():
-                                subproperties[STATIC_FRICTION] = self.initial_friction_coefficient
-                                subproperties[DYNAMIC_FRICTION] = self.initial_friction_coefficient
-                        if measured_unbalanced_force < self.tolerance_of_unbalanced_force or mean_stress < self.tolerance_of_target_mean_stress:
-                            self.second_stage_flag = True
-                            self.WriteOutMdpaFileOfParticles("inletPGDEM.mdpa")
-                            self.PrintResultsForGid(self.time)
-                            self.is_start_servo_control = True
-                            self.parameters["BoundingBoxMoveOption"].SetBool(True)
-                            self.parameters["BoundingBoxServoLoadingOption"].SetBool(True)
-                            for properties in self.spheres_model_part.Properties:
-                                for subproperties in properties.GetSubProperties():
-                                    subproperties[ROLLING_FRICTION] = self.initial_rolling_friction_coefficient
-                        
-                        #self.copy_files_and_run_show_results()
-                        #exit(0)
-                    elif measured_unbalanced_force < self.tolerance_of_unbalanced_force: # (target stress, packing density) in the inaccessiable region (2)
-                        self.second_stage_flag = True
-                        self.WriteOutMdpaFileOfParticles("inletPGDEM.mdpa")
-                        self.PrintResultsForGid(self.time)
-                        if mean_stress > target_mean_stress:
-                            self.is_in_inaccessibale_region2 = True
-                        self.is_start_servo_control = True
-                        self.parameters["BoundingBoxMoveOption"].SetBool(True)
-                        self.parameters["BoundingBoxServoLoadingOption"].SetBool(True)
+                    if mean_stress < target_mean_stress:
+                        if self.step3_restore_state is None:
+                            self.step3_restore_state = {
+                                "sim_time": float(self.time),
+                                "mean_stress": float(mean_stress),
+                                "alpha_cell": float(self.final_packing_density),
+                                "f_ub_cell": float(f_ub_cell),
+                                "f_ub_sphere": float(f_ub_sphere),
+                            }
                         for properties in self.spheres_model_part.Properties:
                             for subproperties in properties.GetSubProperties():
                                 subproperties[STATIC_FRICTION] = self.initial_friction_coefficient
                                 subproperties[DYNAMIC_FRICTION] = self.initial_friction_coefficient
                                 subproperties[ROLLING_FRICTION] = self.initial_rolling_friction_coefficient
-                        #self.copy_files_and_run_show_results()
-                        #exit(0)
+                        if measured_unbalanced_force < self.tolerance_of_unbalanced_force or mean_stress < self.tolerance_of_target_mean_stress:
+                            self.second_stage_flag = True
+                            self.servo_start_state = {
+                                "sim_time": float(self.time),
+                                "mean_stress": float(mean_stress),
+                                "alpha_cell": float(self.final_packing_density),
+                                "f_ub_cell": float(f_ub_cell),
+                                "f_ub_sphere": float(f_ub_sphere),
+                                "branch": "final_trial_region_a_or_normal",
+                            }
+                            self.measured_stress_list.clear()
+                            self.is_start_servo_control = True
+                            self.bounding_box_servo_loading_option = True
+                            self.parameters["BoundingBoxMoveOption"].SetBool(True)
+                            self.parameters["BoundingBoxServoLoadingOption"].SetBool(True)
+                            self.DEM_parameters["BoundingBoxMoveOption"].SetBool(True)
+                            self.DEM_parameters["BoundingBoxServoLoadingOption"].SetBool(True)
+                    elif measured_unbalanced_force < self.tolerance_of_unbalanced_force:
+                        m_ub_cell = self.ComputeTorqueUnbalancedRatio()
+                        if m_ub_cell < self.tolerance_of_unbalanced_force:
+                            self.second_stage_flag = True
+                            if mean_stress > target_mean_stress:
+                                self.is_in_inaccessibale_region2 = True
+                            self.servo_start_state = {
+                                "sim_time": float(self.time),
+                                "mean_stress": float(mean_stress),
+                                "alpha_cell": float(self.final_packing_density),
+                                "f_ub_cell": float(f_ub_cell),
+                                "f_ub_sphere": float(f_ub_sphere),
+                                "branch": "final_trial_region_b" if self.is_in_inaccessibale_region2 else "final_trial_equilibrated",
+                            }
+                            self.measured_stress_list.clear()
+                            self.is_start_servo_control = True
+                            self.bounding_box_servo_loading_option = True
+                            self.parameters["BoundingBoxMoveOption"].SetBool(True)
+                            self.parameters["BoundingBoxServoLoadingOption"].SetBool(True)
+                            self.DEM_parameters["BoundingBoxMoveOption"].SetBool(True)
+                            self.DEM_parameters["BoundingBoxServoLoadingOption"].SetBool(True)
+                            for properties in self.spheres_model_part.Properties:
+                                for subproperties in properties.GetSubProperties():
+                                    subproperties[STATIC_FRICTION] = self.initial_friction_coefficient
+                                    subproperties[DYNAMIC_FRICTION] = self.initial_friction_coefficient
+                                    subproperties[ROLLING_FRICTION] = self.initial_rolling_friction_coefficient
+                        else:
+                            self.SetAllParticleVelocityToZero()
                     else:
                         self.SetAllParticleVelocityToZero()
-            else: # servo control phase
-
-                mad = 0.0
-                if len(self.measured_stress_list) > self.convergence_data_count:
-                    mad = np.mean([abs(x - target_mean_stress) for x in self.measured_stress_list[-self.convergence_data_count:]])
+            elif not self.ZeroFrictionPhase: # Phase A servo control on final trial
 
                 mad_threshold = self.tolerance_of_target_mean_stress
-                if mad < mad_threshold and len(self.measured_stress_list) > self.convergence_data_count:
-                    if measured_unbalanced_force < self.tolerance_of_unbalanced_force:
-                        self.WriteOutMdpaFileOfParticles("inletPGDEM.mdpa")
-                        with open("success.txt", 'w') as file:
-                            file.write("Simulation completed successfully.")
-                        self.copy_files_and_run_show_results()
-                        exit(0)
+                if len(self.measured_stress_list) >= self.convergence_data_count:
+                    mad = np.mean([abs(x - target_mean_stress) for x in self.measured_stress_list[-self.convergence_data_count:]])
+                    max_comp_err = max(abs(stress_tensor[i][i] - target_normal_stress[i]) for i in range(3))
+                    if mad <= mad_threshold and max_comp_err <= mad_threshold and abs(mean_stress - target_mean_stress) <= mad_threshold:
+                        if measured_unbalanced_force < self.tolerance_of_unbalanced_force and self.normalized_kinematic_energy < 1e-6:
+                            m_ub_cell = self.ComputeTorqueUnbalancedRatio()
+                            if m_ub_cell < self.tolerance_of_unbalanced_force:
+                                if not self.is_in_inaccessibale_region2 and (self.target_packing_density - self.final_packing_density) > self.tolerance_of_packing_density and self.phase_b_cycles < 2000:
+                                    # Still below target density on final trial: pulse Phase B until accessible max or tolerance reached
+                                    for properties in self.spheres_model_part.Properties:
+                                        for subproperties in properties.GetSubProperties():
+                                            subproperties[STATIC_FRICTION] = 0.0
+                                            subproperties[DYNAMIC_FRICTION] = 0.0
+                                    self.ZeroFrictionPhase = True
+                                    self.zero_friction_phase_counter = 0
+                                    self.measured_stress_list.clear()
+                                    self.phase_b_cycles += 1
+                                else:
+                                    in_tol = abs(self.final_packing_density - self.target_packing_density) <= self.tolerance_of_packing_density
+                                    status = "accepted" if in_tol else ("fallback_region_b" if self.is_in_inaccessibale_region2 else "fallback_region_a")
+                                    self._GetSolver().PrepareElementsForPrinting()
+                                    if self.DEM_parameters["ContactMeshOption"].GetBool():
+                                        self._GetSolver().PrepareContactElementsForPrinting()
+                                    self.WriteOutMdpaFileOfParticles("inletPGDEM.mdpa")
+                                    self.ExportAcceptedSnapshot(stress_tensor)
+                                    self.WriteRunSummary(status, stress_tensor, mean_stress, target_mean_stress, f_ub_cell, f_ub_sphere, m_ub_cell, mcn)
+                                    with open("success.txt", 'w') as file:
+                                        file.write(status + "\n")
+                                    self.copy_files_and_run_show_results()
+                                    exit(0)
         self.final_check_counter += 1
 
     def FinalizeSolutionStep(self):
