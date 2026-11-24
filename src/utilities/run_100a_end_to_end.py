@@ -161,6 +161,10 @@ class Full100AStage(DEMAnalysisStage):
     def Initialize(self):
         super().Initialize()
         self.creator_destructor.ZeroAllParticleVelocities(self.spheres_model_part)
+        self.total_solid_volume = sum(
+            (4.0 / 3.0) * math.pi * (n.GetSolutionStepValue(RADIUS) ** 3)
+            for n in self.spheres_model_part.Nodes
+        )
         self.prev_L = self._box_lengths()
 
     def _box_lengths(self) -> tuple[float, float, float]:
@@ -249,10 +253,8 @@ class Full100AStage(DEMAnalysisStage):
             return
         self.check_counter = 0
 
-        self.UpdateFinalPackingVolume()
-        self.MeasureTotalPackingDensityOfFinalPacking()
         lx, ly, lz = self._box_lengths()
-        alpha_now = float(self.final_packing_density)
+        alpha_now = float(self.total_solid_volume / (lx * ly * lz))
         st = self.MeasureSphereForGettingGlobalStressTensor()
         sxx, syy, szz = float(st[0][0]), float(st[1][1]), float(st[2][2])
         p_mean = (sxx + syy + szz) / 3.0
