@@ -151,8 +151,10 @@ def seed_100a_particles(alpha_trial: float, box_length: float = 0.005, init_scal
 
 
 class ExpansionStage(DEMAnalysisStage):
-    def __init__(self, model, params):
+    def __init__(self, model, params, purge_every: int = 10):
         super().__init__(model, params)
+        self._purge_every = int(purge_every)
+        self._step_cnt = 0
 
     def ReadMaterialsFile(self):
         super().ReadMaterialsFile()
@@ -161,7 +163,9 @@ class ExpansionStage(DEMAnalysisStage):
         self.DEM_material_parameters["material_relations"][0]["Variables"]["ROLLING_FRICTION"].SetDouble(0.0)
 
     def OutputSolutionStep(self):
-        pass
+        self._step_cnt += 1
+        if self._purge_every > 0 and (self._step_cnt % self._purge_every == 0):
+            self.creator_destructor.ZeroAllParticleVelocities(self.spheres_model_part)
 
     def ExportPositions(self) -> np.ndarray:
         return np.array([[n.X, n.Y, n.Z] for n in self.spheres_model_part.Nodes], dtype=float)
@@ -201,6 +205,7 @@ class Full100AStage(DEMAnalysisStage):
         self.phase = "step3_relax"
         self.check_freq = 250  # 5 us at dt = 2e-8 s
         self.check_counter = 0
+        self.last_p_mean = 1.0e9
         self.zero_friction_phase = False
         self.zero_friction_counter = 0
         self.measured_stress_list = []
@@ -323,6 +328,9 @@ class Full100AStage(DEMAnalysisStage):
                 self.zero_friction_phase = False
 
         self.check_counter += 1
+        # During high-stress early Step 3 (p > 100 kPa), purge velocities every 25 steps to prevent particle tunneling
+        if self.phase == "step3_relax" and self.last_p_mean > 1.0e5 and (self.check_counter % 25 == 0):
+            self.creator_destructor.ZeroAllParticleVelocities(self.spheres_model_part)
         if self.check_counter < self.check_freq:
             return
         self.check_counter = 0
@@ -332,6 +340,7 @@ class Full100AStage(DEMAnalysisStage):
         st = self.MeasureSphereForGettingGlobalStressTensor()
         sxx, syy, szz = float(st[0][0]), float(st[1][1]), float(st[2][2])
         p_mean = (sxx + syy + szz) / 3.0
+        self.last_p_mean = p_mean
         mcn = float(self.MeasureGlobalMeanCoordinationNumber())
 
         dt_win = self.check_freq * self.spheres_model_part.ProcessInfo[DELTA_TIME]
@@ -680,13 +689,15 @@ def main():
         print(f"Seeded N={len(rad_target)} particles", flush=True)
 
         # Step 2: 5-step frictionless radius expansion from non-overlapping S_r = 0.5 to 1.0
+        # Frequent neighbor search (5) + 10-step velocity purge prevents high-E tunneling
         proj_exp = dict(proj_base)
-        proj_exp["FinalTime"] = 4e-6
+        proj_exp["NeighbourSearchFrequency"] = 5
         for scale in (0.6, 0.7, 0.8, 0.9, 1.0):
+            proj_exp["FinalTime"] = 6e-6 if scale >= 1.0 else 2e-6
             write_mdpa(args.work_dir / "inletPGDEM.mdpa", pos, rad_target * scale)
             params = KratosMultiphysics.Parameters(json.dumps(proj_exp))
             model = KratosMultiphysics.Model()
-            exp_stage = ExpansionStage(model, params)
+            exp_stage = ExpansionStage(model, params, purge_every=10)
             exp_stage.Initialize()
             exp_stage.RunSolutionLoop()
             pos = exp_stage.ExportPositions()
