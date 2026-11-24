@@ -1,0 +1,647 @@
+#!/usr/bin/env python3
+"""End-to-end, single-process, zero-reload (B5) 100A sand workflow for Section 7 (R1):
+  1. Step 1: Uniform periodic seeding with the 10-bin mass-weighted 100A sand PSD (~59k spheres)
+  2. Step 2: 5-step frictionless radius expansion (S_r = 0.5)
+  3. Step 3: Velocity-purged stress balance & friction restoration (mu=0.451, mu_r=0.55)
+  4. Step 4: Two-phase affine servo at 5 kPa (alpha_t=0.001, whole-cell force+torque+KE gates)
+             -> saves accepted_state.npz, inletPGDEM.mdpa, run_summary.json
+  5. Phase 5 (in-memory continuous, zero-reload B5): Isotropic consolidation 5 -> 100 kPa
+             -> logs peak strain rate & inertial number (Q16), saves consolidated_state.npz,
+                consolidation_summary.json
+  6. Phase 6 (in-memory continuous, zero-reload B5): Drained periodic triaxial shear (0 -> 20.5%)
+             at cell closing velocity 0.0731 m/s (TriaxialLoadingVelocity=0.3655 at n_servo=10)
+             -> logs triaxial_curve.txt, saves triaxial_summary.json & provenance.json
+"""
+
+import argparse
+import json
+import math
+import os
+import sys
+import time
+from pathlib import Path
+import numpy as np
+
+import KratosMultiphysics
+from KratosMultiphysics import *
+from KratosMultiphysics.DEMApplication import *
+from KratosMultiphysics.DEMApplication.DEM_analysis_stage import DEMAnalysisStage
+from KratosMultiphysics import Logger
+
+
+# 10-bin mass-weighted 100A sand PSD decoded from fig_100A_psd.pdf (d_min=0.080 mm, d_max=0.3125 mm)
+SAND_100A_EDGES_MM = np.array([0.080, 0.095, 0.107, 0.135, 0.156, 0.176, 0.189, 0.200, 0.232, 0.264, 0.3125])
+SAND_100A_D_BINS_M = np.sqrt(SAND_100A_EDGES_MM[:-1] * SAND_100A_EDGES_MM[1:]) * 1e-3
+SAND_100A_R_BINS_M = 0.5 * SAND_100A_D_BINS_M
+_V_BINS = (4.0 / 3.0) * math.pi * (SAND_100A_R_BINS_M**3)
+_W_NUM = 0.10 / _V_BINS
+SAND_100A_P_NUM = _W_NUM / np.sum(_W_NUM)
+
+
+def write_mdpa(path: Path, positions: np.ndarray, radii: np.ndarray) -> None:
+    with open(path, "w") as f:
+        f.write("Begin ModelPartData\nEnd ModelPartData\n\nBegin Properties 1\nEnd Properties\n\n")
+        f.write("Begin Nodes\n")
+        for idx, (x, y, z) in enumerate(positions, 1):
+            f.write(f"{idx} {x:.12g} {y:.12g} {z:.12g}\n")
+        f.write("End Nodes\n\nBegin Elements SphericParticle3D\n")
+        for idx in range(1, len(radii) + 1):
+            f.write(f"{idx} 1 {idx}\n")
+        f.write("End Elements\n\nBegin NodalData RADIUS\n")
+        for idx, r in enumerate(radii, 1):
+            f.write(f"{idx} 0 {r:.12g}\n")
+        f.write("End NodalData\n\nBegin SubModelPart DEMParts_Body\nBegin SubModelPartNodes\n")
+        for idx in range(1, len(radii) + 1):
+            f.write(f"{idx}\n")
+        f.write("End SubModelPartNodes\nBegin SubModelPartElements\n")
+        for idx in range(1, len(radii) + 1):
+            f.write(f"{idx}\n")
+        f.write("End SubModelPartElements\nBegin SubModelPartConditions\nEnd SubModelPartConditions\nEnd SubModelPart\n")
+
+
+def seed_100a_particles(alpha_trial: float, box_length: float = 0.005) -> tuple[np.ndarray, np.ndarray]:
+    rng = np.random.default_rng()
+    aim_vol = (box_length**3) * alpha_trial
+    # Draw in vectorized batches until cumulative volume >= aim_vol
+    radii_list = []
+    cum_vol = 0.0
+    while cum_vol < aim_vol:
+        batch = rng.choice(SAND_100A_R_BINS_M, size=8192, p=SAND_100A_P_NUM)
+        vols = (4.0 / 3.0) * math.pi * (batch**3)
+        csum = np.cumsum(vols)
+        if cum_vol + csum[-1] >= aim_vol:
+            cut = int(np.searchsorted(csum, aim_vol - cum_vol, side="left")) + 1
+            radii_list.append(batch[:cut])
+            cum_vol += float(csum[cut - 1])
+            break
+        radii_list.append(batch)
+        cum_vol += float(csum[-1])
+    radii = np.concatenate(radii_list)
+    half_L = 0.5 * box_length
+    positions = rng.uniform(-half_L, half_L, size=(len(radii), 3))
+    return positions, radii
+
+
+class ExpansionStage(DEMAnalysisStage):
+    def __init__(self, model, params):
+        super().__init__(model, params)
+
+    def ReadMaterialsFile(self):
+        super().ReadMaterialsFile()
+        self.DEM_material_parameters["material_relations"][0]["Variables"]["STATIC_FRICTION"].SetDouble(0.0)
+        self.DEM_material_parameters["material_relations"][0]["Variables"]["DYNAMIC_FRICTION"].SetDouble(0.0)
+        self.DEM_material_parameters["material_relations"][0]["Variables"]["ROLLING_FRICTION"].SetDouble(0.0)
+
+    def OutputSolutionStep(self):
+        pass
+
+    def ExportPositions(self) -> np.ndarray:
+        return np.array([[n.X, n.Y, n.Z] for n in self.spheres_model_part.Nodes], dtype=float)
+
+
+class Full100AStage(DEMAnalysisStage):
+    def __init__(
+        self,
+        model,
+        params,
+        *,
+        alpha_target: float,
+        alpha_tol: float = 0.001,
+        gen_stress_Pa: float = 5000.0,
+        gen_stress_tol_Pa: float = 100.0,
+        consol_stress_Pa: float = 100000.0,
+        target_axial_strain: float = 0.205,
+        triaxial_v_command: float = 0.3655,
+        trial_index: int = 1,
+        is_last_try: bool = False,
+        mu_mat: float = 0.451,
+        mu_r_mat: float = 0.55,
+    ):
+        super().__init__(model, params)
+        self.alpha_target = float(alpha_target)
+        self.alpha_tol = float(alpha_tol)
+        self.gen_stress = float(gen_stress_Pa)
+        self.gen_stress_tol = float(gen_stress_tol_Pa)
+        self.consol_stress = float(consol_stress_Pa)
+        self.target_axial_strain = float(target_axial_strain)
+        self.triaxial_v_command = float(triaxial_v_command)
+        self.trial_index = int(trial_index)
+        self.is_last_try = bool(is_last_try)
+        self.mu_mat = float(mu_mat)
+        self.mu_r_mat = float(mu_r_mat)
+
+        self.phase = "step3_relax"
+        self.check_freq = 250  # 5 us at dt = 2e-8 s
+        self.check_counter = 0
+        self.zero_friction_phase = False
+        self.zero_friction_counter = 0
+        self.measured_stress_list = []
+        self.phase_b_cycles = 0
+        self.step3_restore_state = None
+        self.servo_start_state = None
+        self.gen_status = None
+        self.stop_run = False
+        self.wall_t0 = time.perf_counter()
+
+        # Consolidation & triaxial diagnostics
+        self.consol_peak_strain_rate = 0.0
+        self.consol_peak_inertial_num = 0.0
+        self.consol_vmax_clamped = 0
+        self.shear_peak_inertial_num = 0.0
+        self.Lx0 = self.Ly0 = self.Lz0 = None
+        self.prev_L = None
+
+    def ReadMaterialsFile(self):
+        super().ReadMaterialsFile()
+        # Start Step 3 frictionless, restore material friction once p < p*
+        self.DEM_material_parameters["material_relations"][0]["Variables"]["STATIC_FRICTION"].SetDouble(0.0)
+        self.DEM_material_parameters["material_relations"][0]["Variables"]["DYNAMIC_FRICTION"].SetDouble(0.0)
+        self.DEM_material_parameters["material_relations"][0]["Variables"]["ROLLING_FRICTION"].SetDouble(0.0)
+
+    def Initialize(self):
+        super().Initialize()
+        self.creator_destructor.ZeroAllParticleVelocities(self.spheres_model_part)
+        self.prev_L = self._box_lengths()
+
+    def _box_lengths(self) -> tuple[float, float, float]:
+        return (
+            float(self.BoundingBoxMaxX_update - self.BoundingBoxMinX_update),
+            float(self.BoundingBoxMaxY_update - self.BoundingBoxMinY_update),
+            float(self.BoundingBoxMaxZ_update - self.BoundingBoxMinZ_update),
+        )
+
+    def _set_friction(self, mu: float, mu_r: float | None = None) -> None:
+        for props in self.spheres_model_part.Properties:
+            for sub in props.GetSubProperties():
+                sub[STATIC_FRICTION] = float(mu)
+                sub[DYNAMIC_FRICTION] = float(mu)
+                if mu_r is not None:
+                    sub[ROLLING_FRICTION] = float(mu_r)
+
+    def _compute_ke_norm(self) -> float:
+        self.DEMEnergyCalculator.translational_kinematic_energy = (
+            self.DEMEnergyCalculator.SpheresEnergyUtil.CalculateTranslationalKinematicEnergy(self.spheres_model_part)
+        )
+        self.DEMEnergyCalculator.rotational_kinematic_energy = (
+            self.DEMEnergyCalculator.SpheresEnergyUtil.CalculateRotationalKinematicEnergy(self.spheres_model_part)
+        )
+        self.DEMEnergyCalculator.kinematic_energy = (
+            self.DEMEnergyCalculator.translational_kinematic_energy
+            + self.DEMEnergyCalculator.rotational_kinematic_energy
+        )
+        return float(self.DEMEnergyCalculator.CalculateNormalizedKinematicEnergy())
+
+    def _compute_torque_unbalanced_ratio(self) -> float:
+        n_nodes = self.spheres_model_part.NumberOfNodes()
+        n_contacts = self.contact_model_part.NumberOfElements()
+        if n_nodes == 0 or n_contacts == 0:
+            return 0.0
+        sum_m_sq = 0.0
+        for node in self.spheres_model_part.Nodes:
+            r = node.GetSolutionStepValue(RADIUS)
+            if r > 0.0:
+                m = node.GetSolutionStepValue(PARTICLE_MOMENT)
+                sum_m_sq += (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]) / (r * r)
+        sum_f_sq = 0.0
+        for elem in self.contact_model_part.Elements:
+            cf = elem.GetValue(GLOBAL_CONTACT_FORCE)
+            sum_f_sq += cf[0] * cf[0] + cf[1] * cf[1] + cf[2] * cf[2]
+        if sum_f_sq <= 0.0:
+            return 0.0
+        return math.sqrt((sum_m_sq / n_nodes) / (sum_f_sq / n_contacts))
+
+    def _save_snapshot(self, npz_path: Path, st, lx, ly, lz) -> None:
+        pos = np.array([[n.X, n.Y, n.Z] for n in self.spheres_model_part.Nodes], dtype=float)
+        rad = np.array([n.GetSolutionStepValue(RADIUS) for n in self.spheres_model_part.Nodes], dtype=float)
+        node_ids = np.array([n.Id for n in self.spheres_model_part.Nodes], dtype=np.int64)
+        id_to_idx = {int(nid): i for i, nid in enumerate(node_ids)}
+        pairs = []
+        cforces = []
+        for elem in self.contact_model_part.Elements:
+            nodes = elem.GetNodes()
+            pairs.append((id_to_idx[nodes[0].Id], id_to_idx[nodes[1].Id]))
+            cf = elem.GetValue(GLOBAL_CONTACT_FORCE)
+            cforces.append((cf[0], cf[1], cf[2]))
+        np.savez_compressed(
+            npz_path,
+            node_ids=node_ids,
+            positions=pos,
+            radii=rad,
+            contact_pairs=np.array(pairs, dtype=np.int64) if pairs else np.empty((0, 2), dtype=np.int64),
+            contact_forces=np.array(cforces, dtype=float) if cforces else np.empty((0, 3), dtype=float),
+            box_min=np.array([self.BoundingBoxMinX_update, self.BoundingBoxMinY_update, self.BoundingBoxMinZ_update], dtype=float),
+            box_max=np.array([self.BoundingBoxMaxX_update, self.BoundingBoxMaxY_update, self.BoundingBoxMaxZ_update], dtype=float),
+            box_size=np.array([lx, ly, lz], dtype=float),
+            stress_tensor=np.array([[float(st[i][j]) for j in range(3)] for i in range(3)], dtype=float),
+        )
+
+    def OutputSolutionStep(self):
+        # Handle Phase-B 100-step sliding-friction drop
+        if self.phase == "step4_servo" and self.zero_friction_phase:
+            self.zero_friction_counter += 1
+            if self.zero_friction_counter >= 100:
+                self.zero_friction_counter = 0
+                self._set_friction(self.mu_mat)
+                self.zero_friction_phase = False
+
+        self.check_counter += 1
+        if self.check_counter < self.check_freq:
+            return
+        self.check_counter = 0
+
+        self.UpdateFinalPackingVolume()
+        self.MeasureTotalPackingDensityOfFinalPacking()
+        lx, ly, lz = self._box_lengths()
+        alpha_now = float(self.final_packing_density)
+        st = self.MeasureSphereForGettingGlobalStressTensor()
+        sxx, syy, szz = float(st[0][0]), float(st[1][1]), float(st[2][2])
+        p_mean = (sxx + syy + szz) / 3.0
+        mcn = float(self.MeasureGlobalMeanCoordinationNumber())
+
+        dt_win = self.check_freq * self.spheres_model_part.ProcessInfo[DELTA_TIME]
+        eps_dot_max = max(
+            abs(lx - self.prev_L[0]) / max(self.prev_L[0], 1e-12),
+            abs(ly - self.prev_L[1]) / max(self.prev_L[1], 1e-12),
+            abs(lz - self.prev_L[2]) / max(self.prev_L[2], 1e-12),
+        ) / max(dt_win, 1e-15)
+        self.prev_L = (lx, ly, lz)
+        i_num = eps_dot_max * 0.00018 * math.sqrt(2650.0 / max(abs(p_mean), 1.0))
+
+        # --- PHASE 3: Step 3 Stress Balance ---
+        if self.phase == "step3_relax":
+            ke_norm = self._compute_ke_norm()
+            f_ub = float(self.MeasureSphereForGettingPackingProperties(10.0 * max(lx, ly, lz), 0.0, 0.0, 0.0, "unbalanced_force"))
+            with open("stress_tensor_0.txt", "a") as sf:
+                sf.write(f"{self.time:.9g} {p_mean:.4f} {alpha_now:.8f} {sxx:.4f} {syy:.4f} {szz:.4f} {mcn:.5f} {f_ub:.6g}\n")
+
+            if (alpha_now - self.alpha_target) > self.alpha_tol and not self.is_last_try:
+                self.gen_status = "rejected_density_high_step3"
+                self.stop_run = True
+                return
+
+            if p_mean < self.gen_stress:
+                if self.step3_restore_state is None:
+                    self.step3_restore_state = {"sim_time": float(self.time), "mean_stress": p_mean, "alpha_cell": alpha_now, "f_ub_cell": f_ub}
+                self._set_friction(self.mu_mat, self.mu_r_mat)
+                if f_ub <= 0.01 or p_mean < self.gen_stress_tol:
+                    self.servo_start_state = {"sim_time": float(self.time), "mean_stress": p_mean, "alpha_cell": alpha_now, "f_ub_cell": f_ub}
+                    self.measured_stress_list.clear()
+                    self.phase = "step4_servo"
+                    self.bounding_box_servo_loading_option = True
+                    self.DEM_parameters["BoundingBoxMoveOption"].SetBool(True)
+                    self.DEM_parameters["BoundingBoxServoLoadingOption"].SetBool(True)
+                    s_cfg = self.DEM_parameters["BoundingBoxServoLoadingSettings"]
+                    s_cfg["BoundingBoxServoLoadingType"].SetString("anisotropic")
+                    s_cfg["BoundingBoxServoLoadingStress"].SetVector([self.gen_stress, self.gen_stress, self.gen_stress])
+                    print(f"[Step 3 -> Step 4] p={p_mean:.1f} Pa alpha={alpha_now:.6f} f_ub={f_ub:.4g}", flush=True)
+            elif f_ub <= 0.01:
+                m_ub = self._compute_torque_unbalanced_ratio()
+                if m_ub <= 0.01:
+                    if p_mean > self.gen_stress and not self.is_last_try:
+                        self.gen_status = "rejected_stress_high_step3"
+                        self.stop_run = True
+                        return
+                    self._set_friction(self.mu_mat, self.mu_r_mat)
+                    self.measured_stress_list.clear()
+                    self.phase = "step4_servo"
+                    self.bounding_box_servo_loading_option = True
+                    self.DEM_parameters["BoundingBoxMoveOption"].SetBool(True)
+                    self.DEM_parameters["BoundingBoxServoLoadingOption"].SetBool(True)
+                else:
+                    self.creator_destructor.ZeroAllParticleVelocities(self.spheres_model_part)
+            else:
+                self.creator_destructor.ZeroAllParticleVelocities(self.spheres_model_part)
+            return
+
+        # --- PHASE 4: Step 4 Two-Phase Affine Servo at 5 kPa ---
+        if self.phase == "step4_servo":
+            if self.zero_friction_phase:
+                return
+            ke_norm = self._compute_ke_norm()
+            f_ub = float(self.MeasureSphereForGettingPackingProperties(10.0 * max(lx, ly, lz), 0.0, 0.0, 0.0, "unbalanced_force"))
+            with open("stress_tensor_1.txt", "a") as sf:
+                sf.write(f"{self.time:.9g} {p_mean:.4f} {alpha_now:.8f} {sxx:.4f} {syy:.4f} {szz:.4f} {mcn:.5f} {f_ub:.6g}\n")
+            self.measured_stress_list.append(p_mean)
+
+            if len(self.measured_stress_list) >= 5:
+                mad = float(np.mean([abs(x - self.gen_stress) for x in self.measured_stress_list[-5:]]))
+                max_comp_err = max(abs(sxx - self.gen_stress), abs(syy - self.gen_stress), abs(szz - self.gen_stress))
+                if mad <= self.gen_stress_tol and max_comp_err <= self.gen_stress_tol and abs(p_mean - self.gen_stress) <= self.gen_stress_tol:
+                    if f_ub <= 0.01 and ke_norm <= 1e-6:
+                        m_ub = self._compute_torque_unbalanced_ratio()
+                        if m_ub <= 0.01:
+                            if (alpha_now - self.alpha_target) > self.alpha_tol and not self.is_last_try:
+                                self.gen_status = "rejected_density_high"
+                                self.stop_run = True
+                                return
+                            elif (self.alpha_target - alpha_now) > self.alpha_tol and not self.is_last_try:
+                                self._set_friction(0.0)
+                                self.zero_friction_phase = True
+                                self.zero_friction_counter = 0
+                                self.measured_stress_list.clear()
+                                self.phase_b_cycles += 1
+                            else:
+                                # ACCEPTED at 5 kPa! Save 5 kPa state & continue IN-MEMORY to 100 kPa consolidation!
+                                self.gen_status = "accepted" if abs(alpha_now - self.alpha_target) <= self.alpha_tol else "fallback"
+                                self._save_snapshot(Path("accepted_state.npz"), st, lx, ly, lz)
+                                run_summary = {
+                                    "status": self.gen_status,
+                                    "trial_index": self.trial_index,
+                                    "n_particles": int(self.spheres_model_part.NumberOfNodes()),
+                                    "n_contacts": int(self.contact_model_part.NumberOfElements()),
+                                    "alpha_cell": alpha_now,
+                                    "target_alpha": self.alpha_target,
+                                    "alpha_residual": alpha_now - self.alpha_target,
+                                    "void_ratio": (1.0 - alpha_now) / alpha_now,
+                                    "Dr_DEM_pct": 100.0 * (0.76 - (1.0 - alpha_now) / alpha_now) / 0.26,
+                                    "box_size": [lx, ly, lz],
+                                    "stress_tensor": [[float(st[i][j]) for j in range(3)] for i in range(3)],
+                                    "mean_stress": p_mean,
+                                    "f_ub_cell": f_ub,
+                                    "m_ub_cell": m_ub,
+                                    "normalized_kinetic_energy": ke_norm,
+                                    "mcn_global": mcn,
+                                    "phase_b_cycles": self.phase_b_cycles,
+                                    "step3_restore_state": self.step3_restore_state,
+                                    "servo_start_state": self.servo_start_state,
+                                    "sim_time_5kPa": float(self.time),
+                                    "wall_time_5kPa_sec": float(time.perf_counter() - self.wall_t0),
+                                }
+                                Path("run_summary.json").write_text(json.dumps(run_summary, indent=2) + "\n")
+                                print(
+                                    f"[5 kPa ACCEPTED] alpha={alpha_now:.6f} p={p_mean:.1f} Pa Z={mcn:.4f} "
+                                    f"k={self.phase_b_cycles} wall={run_summary['wall_time_5kPa_sec']/60:.1f}m -> starting 100 kPa consolidation",
+                                    flush=True,
+                                )
+                                self.phase = "phase5_consol"
+                                s_cfg = self.DEM_parameters["BoundingBoxServoLoadingSettings"]
+                                s_cfg["BoundingBoxServoLoadingType"].SetString("anisotropic")
+                                s_cfg["BoundingBoxServoLoadingStress"].SetVector([self.consol_stress, self.consol_stress, self.consol_stress])
+            return
+
+        # --- PHASE 5: In-Memory Isotropic Consolidation 5 -> 100 kPa (B5 exact history) ---
+        if self.phase == "phase5_consol":
+            self.consol_peak_strain_rate = max(self.consol_peak_strain_rate, eps_dot_max)
+            self.consol_peak_inertial_num = max(self.consol_peak_inertial_num, i_num)
+            vmax = self.DEM_parameters["BoundingBoxServoLoadingSettings"]["BoundingBoxServoLoadingVelocityMax"].GetDouble()
+            if max(abs(self.bounding_box_move_velocity[i]) for i in range(3)) >= 0.999 * vmax:
+                self.consol_vmax_clamped += 1
+
+            ke_norm = self._compute_ke_norm()
+            f_ub = float(self.MeasureSphereForGettingPackingProperties(10.0 * max(lx, ly, lz), 0.0, 0.0, 0.0, "unbalanced_force"))
+            with open("consolidation_trace.txt", "a") as cf:
+                cf.write(f"{self.time:.9g} {alpha_now:.8f} {p_mean:.2f} {sxx:.2f} {syy:.2f} {szz:.2f} {f_ub:.6g} {ke_norm:.6g} {mcn:.5f} {i_num:.6g}\n")
+
+            max_err = max(abs(sxx - self.consol_stress), abs(syy - self.consol_stress), abs(szz - self.consol_stress))
+            if max_err <= 500.0 and f_ub <= 0.01 and ke_norm <= 1e-6:
+                m_ub = self._compute_torque_unbalanced_ratio()
+                if m_ub <= 0.01:
+                    self.Lx0, self.Ly0, self.Lz0 = lx, ly, lz
+                    e_c = (1.0 - alpha_now) / alpha_now
+                    dr_c = 100.0 * (0.76 - e_c) / 0.26
+                    consol_summary = {
+                        "alpha_cell": alpha_now,
+                        "void_ratio": e_c,
+                        "Dr_DEM_pct": dr_c,
+                        "mean_stress_Pa": p_mean,
+                        "stress_tensor": [[float(st[i][j]) for j in range(3)] for i in range(3)],
+                        "f_ub_cell": f_ub,
+                        "m_ub_cell": m_ub,
+                        "ke_norm": ke_norm,
+                        "Z_cell": mcn,
+                        "box_lengths_m": [lx, ly, lz],
+                        "peak_strain_rate_s_inv": self.consol_peak_strain_rate,
+                        "peak_inertial_number": self.consol_peak_inertial_num,
+                        "vmax_clamped_polls": self.consol_vmax_clamped,
+                        "sim_time_s": float(self.time),
+                        "wall_time_sec": float(time.perf_counter() - self.wall_t0),
+                    }
+                    Path("consolidation_summary.json").write_text(json.dumps(consol_summary, indent=2) + "\n")
+                    self._save_snapshot(Path("consolidated_state.npz"), st, lx, ly, lz)
+                    print(
+                        f"[100 kPa CONSOLIDATED] alpha={alpha_now:.5f} e={e_c:.4f} Dr={dr_c:.2f}% "
+                        f"p={p_mean:.1f} Pa Z={mcn:.4f} I_peak={self.consol_peak_inertial_num:.3e} -> starting drained shear",
+                        flush=True,
+                    )
+                    self.phase = "phase6_shear"
+                    s_cfg = self.DEM_parameters["BoundingBoxServoLoadingSettings"]
+                    s_cfg["BoundingBoxServoLoadingType"].SetString("triaxail_loading")
+                    s_cfg["TriaxialLoadingVelocity"].SetDouble(self.triaxial_v_command)
+                    with open("triaxial_curve.txt", "w") as tf:
+                        tf.write("# time eps_a_eng eps_a_log eps_v_eng eps_v_log q_Pa p_Pa sxx syy szz Lx Ly Lz Z_cell I_num\n")
+            return
+
+        # --- PHASE 6: In-Memory Drained Periodic Triaxial Shear (0 -> 20.5%) ---
+        if self.phase == "phase6_shear":
+            self.shear_peak_inertial_num = max(self.shear_peak_inertial_num, i_num)
+            eps_a_eng = (self.Ly0 - ly) / self.Ly0
+            eps_a_log = -math.log(ly / self.Ly0)
+            v0 = self.Lx0 * self.Ly0 * self.Lz0
+            v_now = lx * ly * lz
+            eps_v_eng = (v0 - v_now) / v0
+            eps_v_log = -math.log(v_now / v0)
+            q_pa = syy - 0.5 * (sxx + szz)
+            with open("triaxial_curve.txt", "a") as tf:
+                tf.write(
+                    f"{self.time:.9g} {eps_a_eng:.8f} {eps_a_log:.8f} {eps_v_eng:.8f} {eps_v_log:.8f} "
+                    f"{q_pa:.3f} {p_mean:.3f} {sxx:.3f} {syy:.3f} {szz:.3f} "
+                    f"{lx:.8f} {ly:.8f} {lz:.8f} {mcn:.5f} {i_num:.6g}\n"
+                )
+            if eps_a_eng >= self.target_axial_strain:
+                triax_summary = {
+                    "terminal_eps_a_eng": eps_a_eng,
+                    "terminal_eps_v_eng": eps_v_eng,
+                    "terminal_q_Pa": q_pa,
+                    "terminal_p_Pa": p_mean,
+                    "terminal_Z_cell": mcn,
+                    "shear_peak_inertial_number": self.shear_peak_inertial_num,
+                    "triaxial_v_command": self.triaxial_v_command,
+                    "total_wall_time_sec": float(time.perf_counter() - self.wall_t0),
+                }
+                Path("triaxial_summary.json").write_text(json.dumps(triax_summary, indent=2) + "\n")
+                print(
+                    f"[TRIAXIAL DONE] eps_a={100*eps_a_eng:.2f}% eps_v={100*eps_v_eng:.2f}% "
+                    f"q={q_pa/1000:.1f} kPa I_peak={self.shear_peak_inertial_num:.3e}",
+                    flush=True,
+                )
+                self.stop_run = True
+
+    def RunSolutionLoop(self):
+        while self.KeepAdvancingSolutionLoop():
+            self.time = self._GetSolver().AdvanceInTime(self.time)
+            self.InitializeSolutionStep()
+            self._GetSolver().Predict()
+            self._GetSolver().SolveSolutionStep()
+            self.FinalizeSolutionStep()
+            self.OutputSolutionStep()
+            if self.stop_run:
+                break
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--work-dir", type=Path, required=True)
+    parser.add_argument("--alpha-target", type=float, required=True)
+    parser.add_argument("--mu", type=float, default=0.451)
+    parser.add_argument("--mu-r", type=float, default=0.55)
+    parser.add_argument("--triaxial-v-command", type=float, default=0.3655)
+    args = parser.parse_args()
+
+    Logger.GetDefaultOutput().SetSeverity(Logger.Severity.WARNING)
+    args.work_dir.mkdir(parents=True, exist_ok=True)
+    os.chdir(args.work_dir)
+
+    mat_json = {
+        "materials": [{
+            "material_name": "sand_100A",
+            "material_id": 1,
+            "Variables": {
+                "PARTICLE_DENSITY": 2650.0,
+                "YOUNG_MODULUS": 5.0e9,
+                "POISSON_RATIO": 0.2,
+                "PARTICLE_SPHERICITY": 1.0,
+                "DEM_DISCONTINUUM_CONSTITUTIVE_LAW_NAME": "DEM_D_Hertz_viscous_Coulomb",
+                "DEM_CONTINUUM_CONSTITUTIVE_LAW_NAME": "DEMContinuumConstitutiveLaw",
+            },
+        }],
+        "material_relations": [{
+            "material_names_list": ["sand_100A", "sand_100A"],
+            "material_ids_list": [1, 1],
+            "Variables": {
+                "STATIC_FRICTION": float(args.mu),
+                "DYNAMIC_FRICTION": float(args.mu),
+                "FRICTION_DECAY": 500.0,
+                "COEFFICIENT_OF_RESTITUTION": 0.545,
+                "ROLLING_FRICTION": float(args.mu_r),
+                "ROLLING_FRICTION_WITH_WALLS": float(args.mu_r),
+                "DEM_DISCONTINUUM_CONSTITUTIVE_LAW_NAME": "DEM_D_Hertz_viscous_Coulomb",
+                "DEM_ROLLING_FRICTION_MODEL_NAME": "DEMRollingFrictionModelBounded",
+            },
+        }],
+        "material_assignation_table": [["SpheresPart.DEMParts_Body", "sand_100A"]],
+    }
+    (args.work_dir / "MaterialsDEM.json").write_text(json.dumps(mat_json, indent=4) + "\n")
+
+    proj_base = {
+        "Dimension": 3,
+        "PeriodicDomainOption": True,
+        "BoundingBoxOption": True,
+        "AutomaticBoundingBoxOption": False,
+        "BoundingBoxEnlargementFactor": 1.0,
+        "BoundingBoxStartTime": 0.0,
+        "BoundingBoxStopTime": 1000.0,
+        "BoundingBoxMaxX": 0.0025,
+        "BoundingBoxMaxY": 0.0025,
+        "BoundingBoxMaxZ": 0.0025,
+        "BoundingBoxMinX": -0.0025,
+        "BoundingBoxMinY": -0.0025,
+        "BoundingBoxMinZ": -0.0025,
+        "BoundingBoxMoveOption": False,
+        "BoundingBoxMoveVelocity": [1.0, 1.0, 1.0],
+        "BoundingBoxMoveOptionDetail": [1, 1, 1, 1, 1, 1],
+        "BoundingBoxServoLoadingOption": False,
+        "BoundingBoxServoLoadingSettings": {
+            "BoundingBoxServoLoadingType": "anisotropic",
+            "BoundingBoxServoLoadingStress": [5000.0, 5000.0, 5000.0],
+            "BoundingBoxServoLoadingFactor": 20,
+            "BoundingBoxServoLoadingFrequency": 10,
+            "BoundingBoxServoLoadingVelocityMax": 1.0,
+            "MeanParticleDiameterD50": 0.00018,
+            "ParticleYoungsModulus": 5.0e9,
+            "BoundingBoxServoLoadingApplyAffineToParticles": True,
+            "TriaxialLoadingVelocity": float(args.triaxial_v_command),
+        },
+        "GravityX": 0.0,
+        "GravityY": 0.0,
+        "GravityZ": 0.0,
+        "RotationOption": True,
+        "CleanIndentationsOption": False,
+        "EnergyCalculationOption": True,
+        "ComputeStressTensorOption": False,
+        "ShiftParticlesOption": False,
+        "solver_settings": {
+            "RemoveBallsInitiallyTouchingWalls": False,
+            "strategy": "sphere_strategy",
+            "material_import_settings": {"materials_filename": "MaterialsDEM.json"},
+        },
+        "VirtualMassCoefficient": 1.0,
+        "RollingFrictionOption": True,
+        "GlobalDamping": 0.0,
+        "ContactMeshOption": True,
+        "OutputFileType": "Ascii",
+        "Multifile": "multiple_files",
+        "ElementType": "SphericPartDEMElement3D",
+        "TranslationalIntegrationScheme": "Symplectic_Euler",
+        "RotationalIntegrationScheme": "Direct_Integration",
+        "MaxTimeStep": 2e-8,
+        "FinalTime": 2e-6,
+        "NeighbourSearchFrequency": 25,
+        "SearchTolerance": 0.0,
+        "GraphExportFreq": 5e-6,
+        "VelTrapGraphExportFreq": 5e-6,
+        "OutputTimeStep": 100.0,
+        "PostBoundingBox": False,
+        "PostLocalContactForce": False,
+        "PostDisplacement": False,
+        "PostRadius": False,
+        "PostVelocity": False,
+        "PostContactForces": False,
+        "PostStressStrainOption": False,
+        "problem_name": "inletPG",
+        "post_vtk_option": False,
+    }
+    (args.work_dir / "ProjectParametersDEM.json").write_text(json.dumps(proj_base, indent=4) + "\n")
+
+    deltas = [0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01]
+    for trial_idx, delta in enumerate(deltas, 1):
+        alpha_trial = args.alpha_target - delta
+        is_last = trial_idx == len(deltas)
+        with open("generation_marker.txt", "a") as mf:
+            mf.write(f"Trial {trial_idx} - {alpha_trial:.6f}\n")
+        print(f"=== 100A Sand (alpha*={args.alpha_target:.4f}) Trial {trial_idx}: alpha_trial={alpha_trial:.6f} ===", flush=True)
+
+        pos, rad_target = seed_100a_particles(alpha_trial, box_length=0.005)
+        print(f"Seeded N={len(rad_target)} particles", flush=True)
+
+        # Step 2: 5-step frictionless radius expansion (S_r = 0.5)
+        for scale in (0.5, 0.6, 0.7, 0.8, 0.9, 1.0):
+            write_mdpa(args.work_dir / "inletPGDEM.mdpa", pos, rad_target * scale)
+            params = KratosMultiphysics.Parameters(json.dumps(proj_base))
+            model = KratosMultiphysics.Model()
+            exp_stage = ExpansionStage(model, params)
+            exp_stage.Initialize()
+            exp_stage.RunSolutionLoop()
+            pos = exp_stage.ExportPositions()
+            exp_stage.Finalize()
+
+        # Steps 3, 4, 5, 6 in ONE continuous Kratos process (zero-reload B5)
+        write_mdpa(args.work_dir / "inletPGDEM.mdpa", pos, rad_target)
+        proj_run = dict(proj_base)
+        proj_run["FinalTime"] = 10.0
+        params = KratosMultiphysics.Parameters(json.dumps(proj_run))
+        model = KratosMultiphysics.Model()
+        stage = Full100AStage(
+            model,
+            params,
+            alpha_target=args.alpha_target,
+            trial_index=trial_idx,
+            is_last_try=is_last,
+            mu_mat=args.mu,
+            mu_r_mat=args.mu_r,
+            triaxial_v_command=args.triaxial_v_command,
+        )
+        stage.Initialize()
+        stage.RunSolutionLoop()
+        stage.Finalize()
+
+        if stage.gen_status in ("accepted", "fallback"):
+            break
+
+    sys.path.insert(0, "/Users/guillermocasasgonzalez/repos/DEMGen/src/utilities")
+    import provenance_utils as pu
+    prov = pu.collect_provenance(args.work_dir)
+    (args.work_dir / "provenance.json").write_text(json.dumps(prov, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    main()
