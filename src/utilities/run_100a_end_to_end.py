@@ -328,9 +328,14 @@ class Full100AStage(DEMAnalysisStage):
                 self.zero_friction_phase = False
 
         self.check_counter += 1
-        # During high-stress early Step 3 (p > 100 kPa), purge velocities every 25 steps to prevent particle tunneling
-        if self.phase == "step3_relax" and self.last_p_mean > 1.0e5 and (self.check_counter % 25 == 0):
-            self.creator_destructor.ZeroAllParticleVelocities(self.spheres_model_part)
+        # Adaptive high-stress velocity purge in early Step 3 to prevent tunneling while keeping fast relaxation
+        if self.phase == "step3_relax":
+            if self.last_p_mean > 2.0e6 and (self.check_counter % 10 == 0):
+                self.creator_destructor.ZeroAllParticleVelocities(self.spheres_model_part)
+            elif self.last_p_mean > 5.0e5 and (self.check_counter % 25 == 0):
+                self.creator_destructor.ZeroAllParticleVelocities(self.spheres_model_part)
+            elif self.last_p_mean > 5.0e4 and (self.check_counter % 50 == 0):
+                self.creator_destructor.ZeroAllParticleVelocities(self.spheres_model_part)
         if self.check_counter < self.check_freq:
             return
         self.check_counter = 0
@@ -693,7 +698,7 @@ def main():
         proj_exp = dict(proj_base)
         proj_exp["NeighbourSearchFrequency"] = 5
         for scale in (0.6, 0.7, 0.8, 0.9, 1.0):
-            proj_exp["FinalTime"] = 6e-6 if scale >= 1.0 else 2e-6
+            proj_exp["FinalTime"] = 1.0e-5 if scale >= 1.0 else 2.0e-6
             write_mdpa(args.work_dir / "inletPGDEM.mdpa", pos, rad_target * scale)
             params = KratosMultiphysics.Parameters(json.dumps(proj_exp))
             model = KratosMultiphysics.Model()
