@@ -59,7 +59,8 @@ def write_mdpa(path: Path, positions: np.ndarray, radii: np.ndarray) -> None:
         f.write("End SubModelPartElements\nBegin SubModelPartConditions\nEnd SubModelPartConditions\nEnd SubModelPart\n")
 
 
-def seed_100a_particles(alpha_trial: float, box_length: float = 0.005) -> tuple[np.ndarray, np.ndarray]:
+def seed_100a_particles(alpha_trial: float, box_length: float = 0.005, init_scale: float = 0.5) -> tuple[np.ndarray, np.ndarray]:
+    """Non-overlapping periodic RSA seeding at scaled radius S_r * r_target (Step 1 of IRESC)."""
     rng = np.random.default_rng()
     aim_vol = (box_length**3) * alpha_trial
     # Draw in vectorized batches until cumulative volume >= aim_vol
@@ -77,8 +78,75 @@ def seed_100a_particles(alpha_trial: float, box_length: float = 0.005) -> tuple[
         radii_list.append(batch)
         cum_vol += float(csum[-1])
     radii = np.concatenate(radii_list)
+    # Place largest particles first for fast, overlap-free periodic RSA at S_r = 0.5 (alpha_0 ~ 0.075)
+    order = np.argsort(-radii)
+    radii = radii[order]
+    r_init = radii * init_scale
+    n_tot = len(radii)
+
+    max_d = 2.0 * float(r_init[0])
+    n_grid = max(3, int(math.floor(box_length / max_d)))
+    cell_size = box_length / n_grid
+    cells: dict[tuple[int, int, int], list[tuple[float, float, float, float]]] = {}
+    positions = np.empty((n_tot, 3), dtype=float)
     half_L = 0.5 * box_length
-    positions = rng.uniform(-half_L, half_L, size=(len(radii), 3))
+
+    for i in range(n_tot):
+        ri = float(r_init[i])
+        placed = False
+        for _ in range(2000):
+            x = float(rng.uniform(0.0, box_length))
+            y = float(rng.uniform(0.0, box_length))
+            z = float(rng.uniform(0.0, box_length))
+            ix = int(x / cell_size) % n_grid
+            iy = int(y / cell_size) % n_grid
+            iz = int(z / cell_size) % n_grid
+            overlap = False
+            for dx_c in (-1, 0, 1):
+                nx = (ix + dx_c) % n_grid
+                for dy_c in (-1, 0, 1):
+                    ny = (iy + dy_c) % n_grid
+                    for dz_c in (-1, 0, 1):
+                        nz = (iz + dz_c) % n_grid
+                        bucket = cells.get((nx, ny, nz))
+                        if not bucket:
+                            continue
+                        for bx, by, bz, br in bucket:
+                            ddx = x - bx
+                            if ddx > half_L:
+                                ddx -= box_length
+                            elif ddx < -half_L:
+                                ddx += box_length
+                            ddy = y - by
+                            if ddy > half_L:
+                                ddy -= box_length
+                            elif ddy < -half_L:
+                                ddy += box_length
+                            ddz = z - bz
+                            if ddz > half_L:
+                                ddz -= box_length
+                            elif ddz < -half_L:
+                                ddz += box_length
+                            rsum = ri + br
+                            if ddx * ddx + ddy * ddy + ddz * ddz < rsum * rsum:
+                                overlap = True
+                                break
+                        if overlap:
+                            break
+                    if overlap:
+                        break
+                if overlap:
+                    break
+            if not overlap:
+                cells.setdefault((ix, iy, iz), []).append((x, y, z, ri))
+                positions[i, 0] = x - half_L
+                positions[i, 1] = y - half_L
+                positions[i, 2] = z - half_L
+                placed = True
+                break
+        if not placed:
+            raise RuntimeError(f"RSA seeding failed to place particle {i}/{n_tot} at init_scale={init_scale}")
+
     return positions, radii
 
 
@@ -238,6 +306,12 @@ class Full100AStage(DEMAnalysisStage):
             box_size=np.array([lx, ly, lz], dtype=float),
             stress_tensor=np.array([[float(st[i][j]) for j in range(3)] for i in range(3)], dtype=float),
         )
+
+    def InitializeSolutionStep(self):
+        super().InitializeSolutionStep()
+        if self.check_counter == self.check_freq - 1:
+            if self.DEM_parameters["ContactMeshOption"].GetBool():
+                self.UpdateIsTimeToPrintInModelParts(True)
 
     def OutputSolutionStep(self):
         # Handle Phase-B 100-step sliding-friction drop
@@ -605,10 +679,12 @@ def main():
         pos, rad_target = seed_100a_particles(alpha_trial, box_length=0.005)
         print(f"Seeded N={len(rad_target)} particles", flush=True)
 
-        # Step 2: 5-step frictionless radius expansion (S_r = 0.5)
-        for scale in (0.5, 0.6, 0.7, 0.8, 0.9, 1.0):
+        # Step 2: 5-step frictionless radius expansion from non-overlapping S_r = 0.5 to 1.0
+        proj_exp = dict(proj_base)
+        proj_exp["FinalTime"] = 4e-6
+        for scale in (0.6, 0.7, 0.8, 0.9, 1.0):
             write_mdpa(args.work_dir / "inletPGDEM.mdpa", pos, rad_target * scale)
-            params = KratosMultiphysics.Parameters(json.dumps(proj_base))
+            params = KratosMultiphysics.Parameters(json.dumps(proj_exp))
             model = KratosMultiphysics.Model()
             exp_stage = ExpansionStage(model, params)
             exp_stage.Initialize()
