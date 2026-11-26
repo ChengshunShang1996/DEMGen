@@ -575,6 +575,9 @@ def main():
     parser.add_argument("--mu", type=float, default=0.451)
     parser.add_argument("--mu-r", type=float, default=0.55)
     parser.add_argument("--triaxial-v-command", type=float, default=0.3655)
+    parser.add_argument("--neighbour-search-freq", type=int, default=25)
+    parser.add_argument("--search-tolerance", type=float, default=0.0)
+    parser.add_argument("--deltas", type=str, default="0.00025,0.0005,0.001,0.0025,0.005,0.01")
     args = parser.parse_args()
 
     Logger.GetDefaultOutput().SetSeverity(Logger.Severity.WARNING)
@@ -665,8 +668,8 @@ def main():
         "RotationalIntegrationScheme": "Direct_Integration",
         "MaxTimeStep": 2e-8,
         "FinalTime": 2e-6,
-        "NeighbourSearchFrequency": 25,
-        "SearchTolerance": 0.0,
+        "NeighbourSearchFrequency": int(args.neighbour_search_freq),
+        "SearchTolerance": float(args.search_tolerance),
         "GraphExportFreq": 5e-6,
         "VelTrapGraphExportFreq": 5e-6,
         "OutputTimeStep": 100.0,
@@ -682,7 +685,7 @@ def main():
     }
     (args.work_dir / "ProjectParametersDEM.json").write_text(json.dumps(proj_base, indent=4) + "\n")
 
-    deltas = [0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01]
+    deltas = [float(x) for x in args.deltas.split(",") if x.strip()]
     for trial_idx, delta in enumerate(deltas, 1):
         alpha_trial = args.alpha_target - delta
         is_last = trial_idx == len(deltas)
