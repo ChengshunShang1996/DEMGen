@@ -578,6 +578,8 @@ def main():
     parser.add_argument("--neighbour-search-freq", type=int, default=25)
     parser.add_argument("--search-tolerance", type=float, default=0.0)
     parser.add_argument("--deltas", type=str, default="0.00025,0.0005,0.001,0.0025,0.005,0.01")
+    parser.add_argument("--box-length", type=float, default=0.005)
+    parser.add_argument("--target-axial-strain", type=float, default=0.205)
     args = parser.parse_args()
 
     Logger.GetDefaultOutput().SetSeverity(Logger.Severity.WARNING)
@@ -623,12 +625,12 @@ def main():
         "BoundingBoxEnlargementFactor": 1.0,
         "BoundingBoxStartTime": 0.0,
         "BoundingBoxStopTime": 1000.0,
-        "BoundingBoxMaxX": 0.0025,
-        "BoundingBoxMaxY": 0.0025,
-        "BoundingBoxMaxZ": 0.0025,
-        "BoundingBoxMinX": -0.0025,
-        "BoundingBoxMinY": -0.0025,
-        "BoundingBoxMinZ": -0.0025,
+        "BoundingBoxMaxX": 0.5 * float(args.box_length),
+        "BoundingBoxMaxY": 0.5 * float(args.box_length),
+        "BoundingBoxMaxZ": 0.5 * float(args.box_length),
+        "BoundingBoxMinX": -0.5 * float(args.box_length),
+        "BoundingBoxMinY": -0.5 * float(args.box_length),
+        "BoundingBoxMinZ": -0.5 * float(args.box_length),
         "BoundingBoxMoveOption": False,
         "BoundingBoxMoveVelocity": [1.0, 1.0, 1.0],
         "BoundingBoxMoveOptionDetail": [1, 1, 1, 1, 1, 1],
@@ -693,7 +695,7 @@ def main():
             mf.write(f"Trial {trial_idx} - {alpha_trial:.6f}\n")
         print(f"=== 100A Sand (alpha*={args.alpha_target:.4f}) Trial {trial_idx}: alpha_trial={alpha_trial:.6f} ===", flush=True)
 
-        pos, rad_target = seed_100a_particles(alpha_trial, box_length=0.005)
+        pos, rad_target = seed_100a_particles(alpha_trial, box_length=float(args.box_length))
         print(f"Seeded N={len(rad_target)} particles", flush=True)
 
         # Step 2: 5-step frictionless radius expansion from non-overlapping S_r = 0.5 to 1.0
@@ -726,6 +728,7 @@ def main():
             mu_mat=args.mu,
             mu_r_mat=args.mu_r,
             triaxial_v_command=args.triaxial_v_command,
+            target_axial_strain=args.target_axial_strain,
         )
         stage.Initialize()
         stage.RunSolutionLoop()
