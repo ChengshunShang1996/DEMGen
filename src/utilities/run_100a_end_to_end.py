@@ -17,6 +17,7 @@ import argparse
 import json
 import math
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -59,9 +60,15 @@ def write_mdpa(path: Path, positions: np.ndarray, radii: np.ndarray) -> None:
         f.write("End SubModelPartElements\nBegin SubModelPartConditions\nEnd SubModelPartConditions\nEnd SubModelPart\n")
 
 
-def seed_100a_particles(alpha_trial: float, box_length: float = 0.005, init_scale: float = 0.5) -> tuple[np.ndarray, np.ndarray]:
+def seed_100a_particles(
+    alpha_trial: float,
+    box_length: float = 0.005,
+    init_scale: float = 0.5,
+    rng: np.random.Generator | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
     """Non-overlapping periodic RSA seeding at scaled radius S_r * r_target (Step 1 of IRESC)."""
-    rng = np.random.default_rng()
+    if rng is None:
+        rng = np.random.default_rng()
     aim_vol = (box_length**3) * alpha_trial
     # Draw in vectorized batches until cumulative volume >= aim_vol
     radii_list = []
@@ -188,6 +195,9 @@ class Full100AStage(DEMAnalysisStage):
         is_last_try: bool = False,
         mu_mat: float = 0.451,
         mu_r_mat: float = 0.55,
+        shear_servo_beta: float = 100.0,
+        shear_servo_ni: float = 200.0,
+        ref_box_length: float = 0.005,
     ):
         super().__init__(model, params)
         self.alpha_target = float(alpha_target)
@@ -201,6 +211,9 @@ class Full100AStage(DEMAnalysisStage):
         self.is_last_try = bool(is_last_try)
         self.mu_mat = float(mu_mat)
         self.mu_r_mat = float(mu_r_mat)
+        self.shear_servo_beta = float(shear_servo_beta)
+        self.shear_servo_ni = float(shear_servo_ni)
+        self.ref_box_length = float(ref_box_length)
 
         self.phase = "step3_relax"
         self.check_freq = 250  # 5 us at dt = 2e-8 s
@@ -213,6 +226,7 @@ class Full100AStage(DEMAnalysisStage):
         self.step3_restore_state = None
         self.servo_start_state = None
         self.gen_status = None
+        self.final_5kpa_alpha = None
         self.stop_run = False
         self.wall_t0 = time.perf_counter()
 
@@ -221,6 +235,9 @@ class Full100AStage(DEMAnalysisStage):
         self.consol_peak_inertial_num = 0.0
         self.consol_vmax_clamped = 0
         self.shear_peak_inertial_num = 0.0
+        self.shear_v_int_x = 0.0
+        self.shear_v_int_z = 0.0
+        self.shear_s3_samples = []
         self.Lx0 = self.Ly0 = self.Lz0 = None
         self.prev_L = None
 
@@ -246,6 +263,39 @@ class Full100AStage(DEMAnalysisStage):
             float(self.BoundingBoxMaxY_update - self.BoundingBoxMinY_update),
             float(self.BoundingBoxMaxZ_update - self.BoundingBoxMinZ_update),
         )
+
+    def CalculateBoundingBoxMoveVelocityTriaxailLoading(self, measured_global_stress):
+        """Overdamped discrete-time PI lateral servo for Phase 6 drained triaxial shear.
+        Eliminates steady-state confining-stress droop on lateral axes (x, z) under continuous
+        axial compression while leaving Steps 1-5 IRESC generation/consolidation untouched.
+        """
+        s_cfg = self.DEM_parameters["BoundingBoxServoLoadingSettings"]
+        servo_stress = s_cfg["BoundingBoxServoLoadingStress"].GetVector()
+        d50 = s_cfg["MeanParticleDiameterD50"].GetDouble()
+        young = s_cfg["ParticleYoungsModulus"].GetDouble()
+        v_max = s_cfg["BoundingBoxServoLoadingVelocityMax"].GetDouble()
+        dt = self.spheres_model_part.ProcessInfo.GetValue(DELTA_TIME)
+
+        lx, _, lz = self._box_lengths()
+        base_kp = self.shear_servo_beta * d50 / (dt * young)
+        kp_x = base_kp * (lx / self.ref_box_length)
+        kp_z = base_kp * (lz / self.ref_box_length)
+
+        err_x = float(servo_stress[0] - measured_global_stress[0][0])
+        err_z = float(servo_stress[2] - measured_global_stress[2][2])
+
+        if self.shear_servo_ni > 0.0:
+            ki_x = kp_x / self.shear_servo_ni
+            ki_z = kp_z / self.shear_servo_ni
+            self.shear_v_int_x = float(np.clip(self.shear_v_int_x + ki_x * err_x, -v_max, v_max))
+            self.shear_v_int_z = float(np.clip(self.shear_v_int_z + ki_z * err_z, -v_max, v_max))
+
+        vx = float(np.clip(kp_x * err_x + self.shear_v_int_x, -v_max, v_max))
+        vz = float(np.clip(kp_z * err_z + self.shear_v_int_z, -v_max, v_max))
+
+        self.bounding_box_move_velocity[0] = vx
+        self.bounding_box_move_velocity[1] = s_cfg["TriaxialLoadingVelocity"].GetDouble()
+        self.bounding_box_move_velocity[2] = vz
 
     def _set_friction(self, mu: float, mu_r: float | None = None) -> None:
         for props in self.spheres_model_part.Properties:
@@ -420,19 +470,21 @@ class Full100AStage(DEMAnalysisStage):
                     if f_ub <= 0.01 and ke_norm <= 1e-6:
                         m_ub = self._compute_torque_unbalanced_ratio()
                         if m_ub <= 0.01:
-                            if (alpha_now - self.alpha_target) > self.alpha_tol and not self.is_last_try:
-                                self.gen_status = "rejected_density_high"
-                                self.stop_run = True
-                                return
-                            elif (self.alpha_target - alpha_now) > self.alpha_tol and not self.is_last_try:
+                            if (self.alpha_target - alpha_now) > self.alpha_tol and self.phase_b_cycles < 1000:
                                 self._set_friction(0.0)
                                 self.zero_friction_phase = True
                                 self.zero_friction_counter = 0
                                 self.measured_stress_list.clear()
                                 self.phase_b_cycles += 1
                             else:
-                                # ACCEPTED at 5 kPa! Save 5 kPa state & continue IN-MEMORY to 100 kPa consolidation!
-                                self.gen_status = "accepted" if abs(alpha_now - self.alpha_target) <= self.alpha_tol else "fallback"
+                                # Equilibrated at 5 kPa! Save 5 kPa state and pause for outer trial selector
+                                if abs(alpha_now - self.alpha_target) <= self.alpha_tol:
+                                    self.gen_status = "accepted"
+                                elif (alpha_now - self.alpha_target) > self.alpha_tol:
+                                    self.gen_status = "overshoot_equilibrated"
+                                else:
+                                    self.gen_status = "cycle_cap_equilibrated"
+                                self.final_5kpa_alpha = alpha_now
                                 self._save_snapshot(Path("accepted_state.npz"), st, lx, ly, lz)
                                 run_summary = {
                                     "status": self.gen_status,
@@ -459,14 +511,12 @@ class Full100AStage(DEMAnalysisStage):
                                 }
                                 Path("run_summary.json").write_text(json.dumps(run_summary, indent=2) + "\n")
                                 print(
-                                    f"[5 kPa ACCEPTED] alpha={alpha_now:.6f} p={p_mean:.1f} Pa Z={mcn:.4f} "
-                                    f"k={self.phase_b_cycles} wall={run_summary['wall_time_5kPa_sec']/60:.1f}m -> starting 100 kPa consolidation",
+                                    f"[5 kPa {self.gen_status.upper()}] trial={self.trial_index} alpha={alpha_now:.6f} "
+                                    f"p={p_mean:.1f} Pa Z={mcn:.4f} k={self.phase_b_cycles} "
+                                    f"wall={run_summary['wall_time_5kPa_sec']/60:.1f}m",
                                     flush=True,
                                 )
-                                self.phase = "phase5_consol"
-                                s_cfg = self.DEM_parameters["BoundingBoxServoLoadingSettings"]
-                                s_cfg["BoundingBoxServoLoadingType"].SetString("anisotropic")
-                                s_cfg["BoundingBoxServoLoadingStress"].SetVector([self.consol_stress, self.consol_stress, self.consol_stress])
+                                self.stop_run = True
             return
 
         # --- PHASE 5: In-Memory Isotropic Consolidation 5 -> 100 kPa (B5 exact history) ---
@@ -514,6 +564,8 @@ class Full100AStage(DEMAnalysisStage):
                         flush=True,
                     )
                     self.phase = "phase6_shear"
+                    self.shear_v_int_x = 0.0
+                    self.shear_v_int_z = 0.0
                     s_cfg = self.DEM_parameters["BoundingBoxServoLoadingSettings"]
                     s_cfg["BoundingBoxServoLoadingType"].SetString("triaxail_loading")
                     s_cfg["TriaxialLoadingVelocity"].SetDouble(self.triaxial_v_command)
@@ -530,7 +582,10 @@ class Full100AStage(DEMAnalysisStage):
             v_now = lx * ly * lz
             eps_v_eng = (v0 - v_now) / v0
             eps_v_log = -math.log(v_now / v0)
-            q_pa = syy - 0.5 * (sxx + szz)
+            s3_pa = 0.5 * (sxx + szz)
+            q_pa = syy - s3_pa
+            if eps_a_eng >= 0.001:
+                self.shear_s3_samples.append(s3_pa)
             with open("triaxial_curve.txt", "a") as tf:
                 tf.write(
                     f"{self.time:.9g} {eps_a_eng:.8f} {eps_a_log:.8f} {eps_v_eng:.8f} {eps_v_log:.8f} "
@@ -538,11 +593,19 @@ class Full100AStage(DEMAnalysisStage):
                     f"{lx:.8f} {ly:.8f} {lz:.8f} {mcn:.5f} {i_num:.6g}\n"
                 )
             if eps_a_eng >= self.target_axial_strain:
+                s3_arr = np.array(self.shear_s3_samples, dtype=float) if self.shear_s3_samples else np.array([s3_pa])
                 triax_summary = {
                     "terminal_eps_a_eng": eps_a_eng,
                     "terminal_eps_v_eng": eps_v_eng,
                     "terminal_q_Pa": q_pa,
                     "terminal_p_Pa": p_mean,
+                    "terminal_s3_Pa": s3_pa,
+                    "s3_mean_Pa": float(np.mean(s3_arr)),
+                    "s3_min_Pa": float(np.min(s3_arr)),
+                    "s3_max_Pa": float(np.max(s3_arr)),
+                    "s3_max_abs_err_Pa": float(np.max(np.abs(s3_arr - self.consol_stress))),
+                    "shear_servo_beta": self.shear_servo_beta,
+                    "shear_servo_ni": self.shear_servo_ni,
                     "terminal_Z_cell": mcn,
                     "shear_peak_inertial_number": self.shear_peak_inertial_num,
                     "triaxial_v_command": self.triaxial_v_command,
@@ -551,10 +614,24 @@ class Full100AStage(DEMAnalysisStage):
                 Path("triaxial_summary.json").write_text(json.dumps(triax_summary, indent=2) + "\n")
                 print(
                     f"[TRIAXIAL DONE] eps_a={100*eps_a_eng:.2f}% eps_v={100*eps_v_eng:.2f}% "
-                    f"q={q_pa/1000:.1f} kPa I_peak={self.shear_peak_inertial_num:.3e}",
+                    f"q={q_pa/1000:.1f} kPa s3_mean={triax_summary['s3_mean_Pa']/1000:.3f} kPa "
+                    f"(max_err={triax_summary['s3_max_abs_err_Pa']:.1f} Pa) I_peak={self.shear_peak_inertial_num:.3e}",
                     flush=True,
                 )
                 self.stop_run = True
+
+    def ContinueConsolidationAndShear(self) -> None:
+        """Continue in-memory from accepted/fallback 5 kPa state through Phase 5 (100 kPa) and Phase 6 (shear)."""
+        self.stop_run = False
+        self.phase = "phase5_consol"
+        s_cfg = self.DEM_parameters["BoundingBoxServoLoadingSettings"]
+        s_cfg["BoundingBoxServoLoadingType"].SetString("anisotropic")
+        s_cfg["BoundingBoxServoLoadingStress"].SetVector([self.consol_stress, self.consol_stress, self.consol_stress])
+        print(
+            f"[CONTINUING IN-MEMORY] trial={self.trial_index} alpha_5kPa={self.final_5kpa_alpha:.6f} -> 100 kPa consolidation & shear",
+            flush=True,
+        )
+        self.RunSolutionLoop()
 
     def RunSolutionLoop(self):
         while self.KeepAdvancingSolutionLoop():
@@ -575,16 +652,21 @@ def main():
     parser.add_argument("--mu", type=float, default=0.451)
     parser.add_argument("--mu-r", type=float, default=0.55)
     parser.add_argument("--triaxial-v-command", type=float, default=0.3655)
-    parser.add_argument("--neighbour-search-freq", type=int, default=25)
+    parser.add_argument("--neighbour-search-freq", type=int, default=10)
     parser.add_argument("--search-tolerance", type=float, default=0.0)
     parser.add_argument("--deltas", type=str, default="0.00025,0.0005,0.001,0.0025,0.005,0.01")
     parser.add_argument("--box-length", type=float, default=0.005)
     parser.add_argument("--target-axial-strain", type=float, default=0.205)
+    parser.add_argument("--shear-servo-beta", type=float, default=100.0)
+    parser.add_argument("--shear-servo-ni", type=float, default=200.0)
+    parser.add_argument("--seed", type=int, default=None)
     args = parser.parse_args()
 
     Logger.GetDefaultOutput().SetSeverity(Logger.Severity.WARNING)
+    args.work_dir = args.work_dir.resolve()
     args.work_dir.mkdir(parents=True, exist_ok=True)
     os.chdir(args.work_dir)
+    rng = np.random.default_rng(args.seed)
 
     mat_json = {
         "materials": [{
@@ -688,33 +770,47 @@ def main():
     (args.work_dir / "ProjectParametersDEM.json").write_text(json.dumps(proj_base, indent=4) + "\n")
 
     deltas = [float(x) for x in args.deltas.split(",") if x.strip()]
+    best_model = None
+    best_stage = None
+    best_trial_dir = None
+    best_abs_err = float("inf")
+    trial_history = []
+    gen_wall_t0 = time.perf_counter()
+
     for trial_idx, delta in enumerate(deltas, 1):
         alpha_trial = args.alpha_target - delta
         is_last = trial_idx == len(deltas)
-        with open("generation_marker.txt", "a") as mf:
+        with open(args.work_dir / "generation_marker.txt", "a") as mf:
             mf.write(f"Trial {trial_idx} - {alpha_trial:.6f}\n")
         print(f"=== 100A Sand (alpha*={args.alpha_target:.4f}) Trial {trial_idx}: alpha_trial={alpha_trial:.6f} ===", flush=True)
 
-        pos, rad_target = seed_100a_particles(alpha_trial, box_length=float(args.box_length))
+        trial_dir = args.work_dir / f"trial_{trial_idx:02d}"
+        if trial_dir.exists():
+            shutil.rmtree(trial_dir)
+        trial_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(args.work_dir / "MaterialsDEM.json", trial_dir / "MaterialsDEM.json")
+        shutil.copyfile(args.work_dir / "ProjectParametersDEM.json", trial_dir / "ProjectParametersDEM.json")
+        os.chdir(trial_dir)
+
+        pos, rad_target = seed_100a_particles(alpha_trial, box_length=float(args.box_length), rng=rng)
         print(f"Seeded N={len(rad_target)} particles", flush=True)
 
         # Step 2: 5-step frictionless radius expansion from non-overlapping S_r = 0.5 to 1.0
-        # Frequent neighbor search (5) + 10-step velocity purge prevents high-E tunneling
         proj_exp = dict(proj_base)
         proj_exp["NeighbourSearchFrequency"] = 5
         for scale in (0.6, 0.7, 0.8, 0.9, 1.0):
             proj_exp["FinalTime"] = 1.0e-5 if scale >= 1.0 else 2.0e-6
-            write_mdpa(args.work_dir / "inletPGDEM.mdpa", pos, rad_target * scale)
+            write_mdpa(trial_dir / "inletPGDEM.mdpa", pos, rad_target * scale)
             params = KratosMultiphysics.Parameters(json.dumps(proj_exp))
-            model = KratosMultiphysics.Model()
-            exp_stage = ExpansionStage(model, params, purge_every=10)
+            exp_model = KratosMultiphysics.Model()
+            exp_stage = ExpansionStage(exp_model, params, purge_every=10)
             exp_stage.Initialize()
             exp_stage.RunSolutionLoop()
             pos = exp_stage.ExportPositions()
             exp_stage.Finalize()
 
-        # Steps 3, 4, 5, 6 in ONE continuous Kratos process (zero-reload B5)
-        write_mdpa(args.work_dir / "inletPGDEM.mdpa", pos, rad_target)
+        # Steps 3 & 4 in isolated trial_dir; pause at 5 kPa equilibrium for trial selection
+        write_mdpa(trial_dir / "inletPGDEM.mdpa", pos, rad_target)
         proj_run = dict(proj_base)
         proj_run["FinalTime"] = 10.0
         params = KratosMultiphysics.Parameters(json.dumps(proj_run))
@@ -729,13 +825,64 @@ def main():
             mu_r_mat=args.mu_r,
             triaxial_v_command=args.triaxial_v_command,
             target_axial_strain=args.target_axial_strain,
+            shear_servo_beta=args.shear_servo_beta,
+            shear_servo_ni=args.shear_servo_ni,
         )
+        stage.wall_t0 = gen_wall_t0
         stage.Initialize()
         stage.RunSolutionLoop()
-        stage.Finalize()
 
-        if stage.gen_status in ("accepted", "fallback"):
+        trial_rec = {
+            "trial_index": trial_idx,
+            "alpha_trial": alpha_trial,
+            "status": stage.gen_status,
+            "alpha_5kPa": stage.final_5kpa_alpha,
+        }
+        trial_history.append(trial_rec)
+
+        if stage.gen_status == "accepted":
+            if best_stage is not None:
+                best_stage.Finalize()
+                best_model = None
+                best_stage = None
+            best_model, best_stage, best_trial_dir = model, stage, trial_dir
             break
+        elif stage.final_5kpa_alpha is not None:
+            abs_err = abs(stage.final_5kpa_alpha - args.alpha_target)
+            if abs_err < best_abs_err:
+                if best_stage is not None:
+                    best_stage.Finalize()
+                best_model, best_stage, best_trial_dir = model, stage, trial_dir
+                best_abs_err = abs_err
+            else:
+                stage.Finalize()
+        else:
+            stage.Finalize()
+
+    if best_stage is None:
+        raise RuntimeError(f"All trials failed to equilibrate at 5 kPa: {trial_history}")
+
+    # Promote winning trial's 5 kPa artifacts to work_dir and continue IN-MEMORY to 100 kPa + shear
+    for fname in ("inletPGDEM.mdpa", "stress_tensor_0.txt", "stress_tensor_1.txt", "accepted_state.npz", "run_summary.json"):
+        src_f = best_trial_dir / fname
+        if src_f.exists():
+            shutil.copyfile(src_f, args.work_dir / fname)
+
+    rsum_path = args.work_dir / "run_summary.json"
+    rsum = json.loads(rsum_path.read_text())
+    if rsum["status"] != "accepted":
+        rsum["status"] = "fallback"
+        best_stage.gen_status = "fallback"
+    rsum["trial_history"] = trial_history
+    rsum["seed"] = args.seed
+    rsum["wall_time_5kPa_total_sec"] = float(time.perf_counter() - gen_wall_t0)
+    rsum_path.write_text(json.dumps(rsum, indent=2) + "\n")
+
+    os.chdir(args.work_dir)
+    best_stage.ContinueConsolidationAndShear()
+    best_stage.Finalize()
+    for tdir in args.work_dir.glob("trial_*"):
+        shutil.rmtree(tdir, ignore_errors=True)
 
     sys.path.insert(0, "/Users/guillermocasasgonzalez/repos/DEMGen/src/utilities")
     import provenance_utils as pu

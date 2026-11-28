@@ -14,6 +14,7 @@ from pathlib import Path
 DEMGEN_REPO = Path("/Users/guillermocasasgonzalez/repos/DEMGen")
 KRATOS_REPO = Path("/Users/guillermocasasgonzalez/repos/Kratos")
 KRATOS_LIBS = [
+    KRATOS_REPO / "bin" / "Release" / "libs" / "libKratosCore.dylib",
     KRATOS_REPO / "bin" / "Release" / "libs" / "libKratosDEMCore.dylib",
     KRATOS_REPO / "bin" / "Release" / "libs" / "KratosDEMApplication.so",
 ]
@@ -81,7 +82,7 @@ def collect_provenance(case_or_packing_dir: Path) -> dict:
         "packing_root": str(packing_root),
         "case_dir": str(case_or_packing_dir),
         "demgen_git": git_info(DEMGEN_REPO),
-        "kratos_git": git_info(KRATOS_REPO, ["applications/DEMApplication", "scripts/configure_dem.sh"]),
+        "kratos_git": git_info(KRATOS_REPO, ["kratos/containers", "applications/DEMApplication", "scripts/configure_dem.sh"]),
         "kratos_binaries": {p.name: sha256_file(p) for p in KRATOS_LIBS},
         "environment": {
             "python_executable": sys.executable,
