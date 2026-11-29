@@ -198,6 +198,9 @@ class Full100AStage(DEMAnalysisStage):
         shear_servo_beta: float = 100.0,
         shear_servo_ni: float = 200.0,
         ref_box_length: float = 0.005,
+        servo_i_max: float = 1.0e-3,
+        servo_p_min_Pa: float = 1000.0,
+        rho_grain: float = 2650.0,
     ):
         super().__init__(model, params)
         self.alpha_target = float(alpha_target)
@@ -214,6 +217,9 @@ class Full100AStage(DEMAnalysisStage):
         self.shear_servo_beta = float(shear_servo_beta)
         self.shear_servo_ni = float(shear_servo_ni)
         self.ref_box_length = float(ref_box_length)
+        self.servo_i_max = float(servo_i_max)
+        self.servo_p_min_Pa = float(servo_p_min_Pa)
+        self.rho_grain = float(rho_grain)
 
         self.phase = "step3_relax"
         self.check_freq = 250  # 5 us at dt = 2e-8 s
@@ -230,7 +236,9 @@ class Full100AStage(DEMAnalysisStage):
         self.stop_run = False
         self.wall_t0 = time.perf_counter()
 
-        # Consolidation & triaxial diagnostics
+        # Step 4, consolidation & triaxial diagnostics
+        self.step4_peak_inertial_num = 0.0
+        self.step4_qs_clamped = 0
         self.consol_peak_strain_rate = 0.0
         self.consol_peak_inertial_num = 0.0
         self.consol_vmax_clamped = 0
@@ -263,6 +271,53 @@ class Full100AStage(DEMAnalysisStage):
             float(self.BoundingBoxMaxY_update - self.BoundingBoxMinY_update),
             float(self.BoundingBoxMaxZ_update - self.BoundingBoxMinZ_update),
         )
+
+    def CalculateBoundingBoxMoveVelocityAnisotropic(self, measured_global_stress):
+        """State-adaptive quasi-static inertial-number servo velocity selector:
+        caps |eps_dot_ii| <= (I_max / d50) * sqrt(max(p_mean, p_min) / rho) with I_max = 1e-3,
+        leaving near-equilibrium proportional relaxation (beta = 20) untouched while preventing
+        non-quasi-static wall-slam densification from unjammed clouds or across pressure jumps.
+        """
+        s_cfg = self.DEM_parameters["BoundingBoxServoLoadingSettings"]
+        servo_stress = s_cfg["BoundingBoxServoLoadingStress"].GetVector()
+        beta = s_cfg["BoundingBoxServoLoadingFactor"].GetDouble()
+        n_servo = s_cfg["BoundingBoxServoLoadingFrequency"].GetInt()
+        d50 = s_cfg["MeanParticleDiameterD50"].GetDouble()
+        young = s_cfg["ParticleYoungsModulus"].GetDouble()
+        v_max_cfg = s_cfg["BoundingBoxServoLoadingVelocityMax"].GetDouble()
+        dt = self.spheres_model_part.ProcessInfo.GetValue(DELTA_TIME)
+
+        box_L = self._box_lengths()
+        p_meas = (
+            float(measured_global_stress[0][0])
+            + float(measured_global_stress[1][1])
+            + float(measured_global_stress[2][2])
+        ) / 3.0
+        p_eff = max(p_meas, self.servo_p_min_Pa)
+        eps_dot_qs = (self.servo_i_max / d50) * math.sqrt(p_eff / self.rho_grain)
+        base_coeff = beta * d50 / (dt * young)
+
+        clamped_any = False
+        for i in range(3):
+            li = box_L[i]
+            coeff_i = base_coeff * (li / self.ref_box_length)
+            v_cmd = (float(servo_stress[i]) - float(measured_global_stress[i][i])) * coeff_i
+            v_qs = min(0.5 * n_servo * li * eps_dot_qs, v_max_cfg)
+            if abs(v_cmd) > v_qs:
+                clamped_any = True
+            v_act = float(np.clip(v_cmd, -v_qs, v_qs))
+            self.bounding_box_move_velocity[i] = v_act
+            if self.phase == "step4_servo" and p_meas > 0.0:
+                eps_dot_act = 2.0 * abs(v_act) / (n_servo * li)
+                i_act = eps_dot_act * d50 * math.sqrt(self.rho_grain / p_eff)
+                if i_act > self.step4_peak_inertial_num:
+                    self.step4_peak_inertial_num = i_act
+
+        if clamped_any:
+            if self.phase == "step4_servo":
+                self.step4_qs_clamped += 1
+            elif self.phase == "phase5_consol":
+                self.consol_vmax_clamped += 1
 
     def CalculateBoundingBoxMoveVelocityTriaxailLoading(self, measured_global_stress):
         """Overdamped discrete-time PI lateral servo for Phase 6 drained triaxial shear.
@@ -506,6 +561,10 @@ class Full100AStage(DEMAnalysisStage):
                                     "phase_b_cycles": self.phase_b_cycles,
                                     "step3_restore_state": self.step3_restore_state,
                                     "servo_start_state": self.servo_start_state,
+                                    "servo_i_max": self.servo_i_max,
+                                    "servo_p_min_Pa": self.servo_p_min_Pa,
+                                    "step4_peak_inertial_number": self.step4_peak_inertial_num,
+                                    "step4_qs_clamped_updates": self.step4_qs_clamped,
                                     "sim_time_5kPa": float(self.time),
                                     "wall_time_5kPa_sec": float(time.perf_counter() - self.wall_t0),
                                 }
@@ -523,9 +582,6 @@ class Full100AStage(DEMAnalysisStage):
         if self.phase == "phase5_consol":
             self.consol_peak_strain_rate = max(self.consol_peak_strain_rate, eps_dot_max)
             self.consol_peak_inertial_num = max(self.consol_peak_inertial_num, i_num)
-            vmax = self.DEM_parameters["BoundingBoxServoLoadingSettings"]["BoundingBoxServoLoadingVelocityMax"].GetDouble()
-            if max(abs(self.bounding_box_move_velocity[i]) for i in range(3)) >= 0.999 * vmax:
-                self.consol_vmax_clamped += 1
 
             ke_norm = self._compute_ke_norm()
             f_ub = float(self.MeasureSphereForGettingPackingProperties(10.0 * max(lx, ly, lz), 0.0, 0.0, 0.0, "unbalanced_force"))
@@ -659,6 +715,9 @@ def main():
     parser.add_argument("--target-axial-strain", type=float, default=0.205)
     parser.add_argument("--shear-servo-beta", type=float, default=100.0)
     parser.add_argument("--shear-servo-ni", type=float, default=200.0)
+    parser.add_argument("--servo-i-max", type=float, default=1.0e-3)
+    parser.add_argument("--servo-p-min", type=float, default=1000.0)
+    parser.add_argument("--rho", type=float, default=2650.0)
     parser.add_argument("--seed", type=int, default=None)
     args = parser.parse_args()
 
@@ -673,7 +732,7 @@ def main():
             "material_name": "sand_100A",
             "material_id": 1,
             "Variables": {
-                "PARTICLE_DENSITY": 2650.0,
+                "PARTICLE_DENSITY": float(args.rho),
                 "YOUNG_MODULUS": 5.0e9,
                 "POISSON_RATIO": 0.2,
                 "PARTICLE_SPHERICITY": 1.0,
@@ -723,6 +782,7 @@ def main():
             "BoundingBoxServoLoadingFactor": 20,
             "BoundingBoxServoLoadingFrequency": 10,
             "BoundingBoxServoLoadingVelocityMax": 1.0,
+            "BoundingBoxServoInertialNumberMax": float(args.servo_i_max),
             "MeanParticleDiameterD50": 0.00018,
             "ParticleYoungsModulus": 5.0e9,
             "BoundingBoxServoLoadingApplyAffineToParticles": True,
@@ -827,6 +887,9 @@ def main():
             target_axial_strain=args.target_axial_strain,
             shear_servo_beta=args.shear_servo_beta,
             shear_servo_ni=args.shear_servo_ni,
+            servo_i_max=args.servo_i_max,
+            servo_p_min_Pa=args.servo_p_min,
+            rho_grain=args.rho,
         )
         stage.wall_t0 = gen_wall_t0
         stage.Initialize()
