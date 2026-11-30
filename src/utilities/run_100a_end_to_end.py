@@ -259,6 +259,7 @@ class Full100AStage(DEMAnalysisStage):
         self.consol_peak_strain_rate = 0.0
         self.consol_peak_inertial_num = 0.0
         self.consol_vmax_clamped = 0
+        self.aniso_v_int = [0.0, 0.0, 0.0]
         self.shear_peak_inertial_num = 0.0
         self.shear_v_int_x = 0.0
         self.shear_v_int_z = 0.0
@@ -319,8 +320,15 @@ class Full100AStage(DEMAnalysisStage):
         for i in range(3):
             li = box_L[i]
             coeff_i = base_coeff * (li / self.ref_box_length)
-            v_cmd = (float(servo_stress[i]) - float(measured_global_stress[i][i])) * coeff_i
             v_qs = min(0.5 * n_servo * li * eps_dot_qs, v_max_cfg)
+            err_i = float(servo_stress[i]) - float(measured_global_stress[i][i])
+            v_p = err_i * coeff_i
+            if self.frictional_prep and abs(v_p) < v_qs:
+                ki_i = coeff_i / 250.0
+                self.aniso_v_int[i] = float(
+                    np.clip(self.aniso_v_int[i] + ki_i * err_i, -0.5 * v_qs, 0.5 * v_qs)
+                )
+            v_cmd = v_p + (self.aniso_v_int[i] if self.frictional_prep else 0.0)
             if abs(v_cmd) > v_qs:
                 clamped_any = True
             v_act = float(np.clip(v_cmd, -v_qs, v_qs))
@@ -701,6 +709,7 @@ class Full100AStage(DEMAnalysisStage):
         """Continue in-memory from accepted/fallback 5 kPa state through Phase 5 (100 kPa) and Phase 6 (shear)."""
         self.stop_run = False
         self.phase = "phase5_consol"
+        self.aniso_v_int = [0.0, 0.0, 0.0]
         s_cfg = self.DEM_parameters["BoundingBoxServoLoadingSettings"]
         s_cfg["BoundingBoxServoLoadingType"].SetString("anisotropic")
         s_cfg["BoundingBoxServoLoadingStress"].SetVector([self.consol_stress, self.consol_stress, self.consol_stress])
