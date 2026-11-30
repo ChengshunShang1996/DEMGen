@@ -158,16 +158,29 @@ def seed_100a_particles(
 
 
 class ExpansionStage(DEMAnalysisStage):
-    def __init__(self, model, params, purge_every: int = 10):
+    def __init__(
+        self,
+        model,
+        params,
+        purge_every: int = 10,
+        frictional: bool = False,
+        mu: float = 0.0,
+        mu_r: float = 0.0,
+    ):
+        self._frictional = bool(frictional)
+        self._mu = float(mu)
+        self._mu_r = float(mu_r)
         super().__init__(model, params)
         self._purge_every = int(purge_every)
         self._step_cnt = 0
 
     def ReadMaterialsFile(self):
         super().ReadMaterialsFile()
-        self.DEM_material_parameters["material_relations"][0]["Variables"]["STATIC_FRICTION"].SetDouble(0.0)
-        self.DEM_material_parameters["material_relations"][0]["Variables"]["DYNAMIC_FRICTION"].SetDouble(0.0)
-        self.DEM_material_parameters["material_relations"][0]["Variables"]["ROLLING_FRICTION"].SetDouble(0.0)
+        f_s = self._mu if self._frictional else 0.0
+        f_r = self._mu_r if self._frictional else 0.0
+        self.DEM_material_parameters["material_relations"][0]["Variables"]["STATIC_FRICTION"].SetDouble(f_s)
+        self.DEM_material_parameters["material_relations"][0]["Variables"]["DYNAMIC_FRICTION"].SetDouble(f_s)
+        self.DEM_material_parameters["material_relations"][0]["Variables"]["ROLLING_FRICTION"].SetDouble(f_r)
 
     def OutputSolutionStep(self):
         self._step_cnt += 1
@@ -201,7 +214,11 @@ class Full100AStage(DEMAnalysisStage):
         servo_i_max: float = 1.0e-3,
         servo_p_min_Pa: float = 1000.0,
         rho_grain: float = 2650.0,
+        frictional_prep: bool = False,
+        allow_phase_b: bool = True,
     ):
+        self.frictional_prep = bool(frictional_prep)
+        self.allow_phase_b = bool(allow_phase_b)
         super().__init__(model, params)
         self.alpha_target = float(alpha_target)
         self.alpha_tol = float(alpha_tol)
@@ -251,10 +268,11 @@ class Full100AStage(DEMAnalysisStage):
 
     def ReadMaterialsFile(self):
         super().ReadMaterialsFile()
-        # Start Step 3 frictionless, restore material friction once p < p*
-        self.DEM_material_parameters["material_relations"][0]["Variables"]["STATIC_FRICTION"].SetDouble(0.0)
-        self.DEM_material_parameters["material_relations"][0]["Variables"]["DYNAMIC_FRICTION"].SetDouble(0.0)
-        self.DEM_material_parameters["material_relations"][0]["Variables"]["ROLLING_FRICTION"].SetDouble(0.0)
+        f_s = self.mu_mat if self.frictional_prep else 0.0
+        f_r = self.mu_r_mat if self.frictional_prep else 0.0
+        self.DEM_material_parameters["material_relations"][0]["Variables"]["STATIC_FRICTION"].SetDouble(f_s)
+        self.DEM_material_parameters["material_relations"][0]["Variables"]["DYNAMIC_FRICTION"].SetDouble(f_s)
+        self.DEM_material_parameters["material_relations"][0]["Variables"]["ROLLING_FRICTION"].SetDouble(f_r)
 
     def Initialize(self):
         super().Initialize()
@@ -525,7 +543,7 @@ class Full100AStage(DEMAnalysisStage):
                     if f_ub <= 0.01 and ke_norm <= 1e-6:
                         m_ub = self._compute_torque_unbalanced_ratio()
                         if m_ub <= 0.01:
-                            if (self.alpha_target - alpha_now) > self.alpha_tol and self.phase_b_cycles < 1000:
+                            if self.allow_phase_b and (self.alpha_target - alpha_now) > self.alpha_tol and self.phase_b_cycles < 1000:
                                 self._set_friction(0.0)
                                 self.zero_friction_phase = True
                                 self.zero_friction_counter = 0
@@ -537,12 +555,15 @@ class Full100AStage(DEMAnalysisStage):
                                     self.gen_status = "accepted"
                                 elif (alpha_now - self.alpha_target) > self.alpha_tol:
                                     self.gen_status = "overshoot_equilibrated"
+                                elif not self.allow_phase_b:
+                                    self.gen_status = "frictional_floor_equilibrated"
                                 else:
                                     self.gen_status = "cycle_cap_equilibrated"
                                 self.final_5kpa_alpha = alpha_now
                                 self._save_snapshot(Path("accepted_state.npz"), st, lx, ly, lz)
                                 run_summary = {
                                     "status": self.gen_status,
+                                    "prep_mode": "frictional_step2" if self.frictional_prep else "frictionless_step2",
                                     "trial_index": self.trial_index,
                                     "n_particles": int(self.spheres_model_part.NumberOfNodes()),
                                     "n_contacts": int(self.contact_model_part.NumberOfElements()),
@@ -718,6 +739,9 @@ def main():
     parser.add_argument("--servo-i-max", type=float, default=1.0e-3)
     parser.add_argument("--servo-p-min", type=float, default=1000.0)
     parser.add_argument("--rho", type=float, default=2650.0)
+    parser.add_argument("--frictional-fallback-delta", type=float, default=0.00025)
+    parser.add_argument("--no-frictional-fallback", action="store_true")
+    parser.add_argument("--prior-pass1-summary", type=Path, default=None)
     parser.add_argument("--seed", type=int, default=None)
     args = parser.parse_args()
 
@@ -837,13 +861,14 @@ def main():
     trial_history = []
     gen_wall_t0 = time.perf_counter()
 
-    for trial_idx, delta in enumerate(deltas, 1):
-        alpha_trial = args.alpha_target - delta
-        is_last = trial_idx == len(deltas)
+    def run_single_trial(trial_idx: int, alpha_trial: float, is_last: bool, frictional_prep: bool, allow_phase_b: bool):
+        mode_tag = "frictional_step2" if frictional_prep else "frictionless_step2"
         with open(args.work_dir / "generation_marker.txt", "a") as mf:
-            mf.write(f"Trial {trial_idx} - {alpha_trial:.6f}\n")
-        print(f"=== 100A Sand (alpha*={args.alpha_target:.4f}) Trial {trial_idx}: alpha_trial={alpha_trial:.6f} ===", flush=True)
-
+            mf.write(f"Trial {trial_idx} ({mode_tag}) - {alpha_trial:.6f}\n")
+        print(
+            f"=== 100A Sand (alpha*={args.alpha_target:.4f}) Trial {trial_idx} [{mode_tag}]: alpha_trial={alpha_trial:.6f} ===",
+            flush=True,
+        )
         trial_dir = args.work_dir / f"trial_{trial_idx:02d}"
         if trial_dir.exists():
             shutil.rmtree(trial_dir)
@@ -855,7 +880,6 @@ def main():
         pos, rad_target = seed_100a_particles(alpha_trial, box_length=float(args.box_length), rng=rng)
         print(f"Seeded N={len(rad_target)} particles", flush=True)
 
-        # Step 2: 5-step frictionless radius expansion from non-overlapping S_r = 0.5 to 1.0
         proj_exp = dict(proj_base)
         proj_exp["NeighbourSearchFrequency"] = 5
         for scale in (0.6, 0.7, 0.8, 0.9, 1.0):
@@ -863,13 +887,19 @@ def main():
             write_mdpa(trial_dir / "inletPGDEM.mdpa", pos, rad_target * scale)
             params = KratosMultiphysics.Parameters(json.dumps(proj_exp))
             exp_model = KratosMultiphysics.Model()
-            exp_stage = ExpansionStage(exp_model, params, purge_every=10)
+            exp_stage = ExpansionStage(
+                exp_model,
+                params,
+                purge_every=10,
+                frictional=frictional_prep,
+                mu=args.mu,
+                mu_r=args.mu_r,
+            )
             exp_stage.Initialize()
             exp_stage.RunSolutionLoop()
             pos = exp_stage.ExportPositions()
             exp_stage.Finalize()
 
-        # Steps 3 & 4 in isolated trial_dir; pause at 5 kPa equilibrium for trial selection
         write_mdpa(trial_dir / "inletPGDEM.mdpa", pos, rad_target)
         proj_run = dict(proj_base)
         proj_run["FinalTime"] = 10.0
@@ -890,37 +920,87 @@ def main():
             servo_i_max=args.servo_i_max,
             servo_p_min_Pa=args.servo_p_min,
             rho_grain=args.rho,
+            frictional_prep=frictional_prep,
+            allow_phase_b=allow_phase_b,
         )
         stage.wall_t0 = gen_wall_t0
         stage.Initialize()
         stage.RunSolutionLoop()
+        return model, stage, trial_dir
 
-        trial_rec = {
-            "trial_index": trial_idx,
-            "alpha_trial": alpha_trial,
-            "status": stage.gen_status,
-            "alpha_5kPa": stage.final_5kpa_alpha,
-        }
-        trial_history.append(trial_rec)
-
-        if stage.gen_status == "accepted":
-            if best_stage is not None:
-                best_stage.Finalize()
-                best_model = None
-                best_stage = None
-            best_model, best_stage, best_trial_dir = model, stage, trial_dir
-            break
-        elif stage.final_5kpa_alpha is not None:
-            abs_err = abs(stage.final_5kpa_alpha - args.alpha_target)
-            if abs_err < best_abs_err:
+    if args.prior_pass1_summary is not None and args.prior_pass1_summary.exists():
+        p1 = json.loads(args.prior_pass1_summary.read_text())
+        for rec in p1.get("trial_history", []):
+            r_copy = dict(rec)
+            r_copy.setdefault("prep_mode", "frictionless_step2")
+            trial_history.append(r_copy)
+        best_abs_err = abs(float(p1["alpha_cell"]) - args.alpha_target)
+        pass1_overshot = (float(p1["alpha_cell"]) - args.alpha_target) > 0.001
+    else:
+        for trial_idx, delta in enumerate(deltas, 1):
+            alpha_trial = args.alpha_target - delta
+            is_last = trial_idx == len(deltas)
+            model, stage, trial_dir = run_single_trial(
+                trial_idx, alpha_trial, is_last, frictional_prep=False, allow_phase_b=True
+            )
+            trial_history.append({
+                "trial_index": trial_idx,
+                "prep_mode": "frictionless_step2",
+                "alpha_trial": alpha_trial,
+                "status": stage.gen_status,
+                "alpha_5kPa": stage.final_5kpa_alpha,
+            })
+            if stage.gen_status == "accepted":
                 if best_stage is not None:
                     best_stage.Finalize()
                 best_model, best_stage, best_trial_dir = model, stage, trial_dir
-                best_abs_err = abs_err
+                break
+            elif stage.final_5kpa_alpha is not None:
+                abs_err = abs(stage.final_5kpa_alpha - args.alpha_target)
+                if abs_err < best_abs_err:
+                    if best_stage is not None:
+                        best_stage.Finalize()
+                    best_model, best_stage, best_trial_dir = model, stage, trial_dir
+                    best_abs_err = abs_err
+                else:
+                    stage.Finalize()
             else:
                 stage.Finalize()
+        pass1_overshot = (
+            best_stage is not None
+            and best_stage.gen_status != "accepted"
+            and (best_stage.final_5kpa_alpha - args.alpha_target) > best_stage.alpha_tol
+        )
+
+    # Pass 2: Frictional-expansion Phase-A anchor when all frictionless trials overshoot alpha* + alpha_t
+    if not args.no_frictional_fallback and (pass1_overshot or best_stage is None):
+        f_idx = len(trial_history) + 1
+        alpha_trial_f = args.alpha_target - float(args.frictional_fallback_delta)
+        model_f, stage_f, trial_dir_f = run_single_trial(
+            f_idx, alpha_trial_f, True, frictional_prep=True, allow_phase_b=False
+        )
+        trial_history.append({
+            "trial_index": f_idx,
+            "prep_mode": "frictional_step2",
+            "alpha_trial": alpha_trial_f,
+            "status": stage_f.gen_status,
+            "alpha_5kPa": stage_f.final_5kpa_alpha,
+        })
+        if stage_f.gen_status == "accepted":
+            if best_stage is not None:
+                best_stage.Finalize()
+            best_model, best_stage, best_trial_dir = model_f, stage_f, trial_dir_f
+        elif stage_f.final_5kpa_alpha is not None:
+            abs_err_f = abs(stage_f.final_5kpa_alpha - args.alpha_target)
+            if abs_err_f < best_abs_err or best_stage is None:
+                if best_stage is not None:
+                    best_stage.Finalize()
+                best_model, best_stage, best_trial_dir = model_f, stage_f, trial_dir_f
+                best_abs_err = abs_err_f
+            else:
+                stage_f.Finalize()
         else:
-            stage.Finalize()
+            stage_f.Finalize()
 
     if best_stage is None:
         raise RuntimeError(f"All trials failed to equilibrate at 5 kPa: {trial_history}")
