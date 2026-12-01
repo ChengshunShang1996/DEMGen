@@ -29,6 +29,11 @@ from KratosMultiphysics.DEMApplication import *
 from KratosMultiphysics.DEMApplication.DEM_analysis_stage import DEMAnalysisStage
 from KratosMultiphysics import Logger
 
+try:
+    from KratosMultiphysics.DEMApplication import PeriodicSphereFastKernel as _PeriodicSphereFastKernel
+except ImportError:
+    _PeriodicSphereFastKernel = None
+
 
 # 10-bin mass-weighted 100A sand PSD decoded from fig_100A_psd.pdf (d_min=0.080 mm, d_max=0.3125 mm)
 SAND_100A_EDGES_MM = np.array([0.080, 0.095, 0.107, 0.135, 0.156, 0.176, 0.189, 0.200, 0.232, 0.264, 0.3125])
@@ -65,6 +70,7 @@ def seed_100a_particles(
     box_length: float = 0.005,
     init_scale: float = 0.5,
     rng: np.random.Generator | None = None,
+    use_cpp_rsa: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Non-overlapping periodic RSA seeding at scaled radius S_r * r_target (Step 1 of IRESC)."""
     if rng is None:
@@ -87,7 +93,15 @@ def seed_100a_particles(
     radii = np.concatenate(radii_list)
     # Place largest particles first for fast, overlap-free periodic RSA at S_r = 0.5 (alpha_0 ~ 0.075)
     order = np.argsort(-radii)
-    radii = radii[order]
+    radii = np.ascontiguousarray(radii[order], dtype=np.float64)
+
+    if use_cpp_rsa and _PeriodicSphereFastKernel is not None:
+        cpp_seed = int(rng.integers(0, (1 << 63) - 1))
+        positions = _PeriodicSphereFastKernel.PlacePeriodicRSA(
+            radii, float(init_scale), float(box_length), cpp_seed
+        )
+        return positions, radii
+
     r_init = radii * init_scale
     n_tot = len(radii)
 
@@ -731,6 +745,565 @@ class Full100AStage(DEMAnalysisStage):
                 break
 
 
+class FastKernel100AStage:
+    """In-memory IEEE-754 float64 PeriodicSphereFastKernel driver matching ExpansionStage + Full100AStage
+    physics, servo laws, convergence gates, and output files without ASCII .mdpa reload round-trips.
+    """
+
+    PHASE_EXPANSION = 1
+    PHASE_STEP3_RELAX = 2
+    PHASE_STEP4_SERVO = 3
+    PHASE_CONSOL = 4
+    PHASE_SHEAR = 5
+
+    SERVO_NONE = 0
+    SERVO_ANISO_QS = 1
+    SERVO_TRIAXIAL_PI = 2
+
+    def __init__(
+        self,
+        *,
+        positions_init: np.ndarray,
+        radii_target: np.ndarray,
+        trial_dir: Path,
+        box_length: float = 0.005,
+        dt: float = 2.0e-8,
+        final_time: float = 10.0,
+        neighbour_search_freq: int = 10,
+        search_tolerance: float = 0.0,
+        verlet_skin: float = 2.0e-6,
+        alpha_target: float,
+        alpha_tol: float = 0.001,
+        gen_stress_Pa: float = 5000.0,
+        gen_stress_tol_Pa: float = 100.0,
+        consol_stress_Pa: float = 100000.0,
+        target_axial_strain: float = 0.205,
+        triaxial_v_command: float = 0.3655,
+        trial_index: int = 1,
+        is_last_try: bool = False,
+        mu_mat: float = 0.40,
+        mu_r_mat: float = 0.35,
+        young: float = 5.0e9,
+        poisson: float = 0.20,
+        restitution: float = 0.545,
+        friction_decay: float = 500.0,
+        servo_beta: float = 20.0,
+        n_step_servo: int = 10,
+        d50: float = 0.00018,
+        v_max: float = 1.0,
+        shear_servo_beta: float = 100.0,
+        shear_servo_ni: float = 200.0,
+        ref_box_length: float = 0.005,
+        servo_i_max: float = 1.0e-3,
+        servo_p_min_Pa: float = 1000.0,
+        rho_grain: float = 2650.0,
+        frictional_prep: bool = False,
+        allow_phase_b: bool = True,
+        wall_t0: float | None = None,
+    ):
+        if _PeriodicSphereFastKernel is None:
+            raise RuntimeError("PeriodicSphereFastKernel is not available in KratosDEMApplication")
+
+        self.trial_dir = Path(trial_dir)
+        self.positions_init = np.ascontiguousarray(positions_init, dtype=np.float64)
+        self.radii_target = np.ascontiguousarray(radii_target, dtype=np.float64)
+        self.n_particles = int(len(self.radii_target))
+        self.box_length = float(box_length)
+        self.dt = float(dt)
+        self.final_time = float(final_time)
+        self.neighbour_search_freq = int(neighbour_search_freq)
+        self.search_tolerance = float(search_tolerance)
+        self.verlet_skin = float(verlet_skin)
+
+        self.alpha_target = float(alpha_target)
+        self.alpha_tol = float(alpha_tol)
+        self.gen_stress = float(gen_stress_Pa)
+        self.gen_stress_tol = float(gen_stress_tol_Pa)
+        self.consol_stress = float(consol_stress_Pa)
+        self.target_axial_strain = float(target_axial_strain)
+        self.triaxial_v_command = float(triaxial_v_command)
+        self.trial_index = int(trial_index)
+        self.is_last_try = bool(is_last_try)
+        self.mu_mat = float(mu_mat)
+        self.mu_r_mat = float(mu_r_mat)
+        self.young = float(young)
+        self.poisson = float(poisson)
+        self.restitution = float(restitution)
+        self.friction_decay = float(friction_decay)
+        self.servo_beta = float(servo_beta)
+        self.n_step_servo = int(n_step_servo)
+        self.d50 = float(d50)
+        self.v_max = float(v_max)
+        self.shear_servo_beta = float(shear_servo_beta)
+        self.shear_servo_ni = float(shear_servo_ni)
+        self.ref_box_length = float(ref_box_length)
+        self.servo_i_max = float(servo_i_max)
+        self.servo_p_min = float(servo_p_min_Pa)
+        self.rho_grain = float(rho_grain)
+        self.frictional_prep = bool(frictional_prep)
+        self.allow_phase_b = bool(allow_phase_b)
+
+        self.phase = "step3_relax"
+        self.check_freq = 250
+        self.last_p_mean = 1.0e9
+        self.measured_stress_list: list[float] = []
+        self.phase_b_cycles = 0
+        self.step3_restore_state = None
+        self.servo_start_state = None
+        self.gen_status = None
+        self.final_5kpa_alpha = None
+        self.stop_run = False
+        self.wall_t0 = float(wall_t0) if wall_t0 is not None else time.perf_counter()
+
+        self.consol_peak_strain_rate = 0.0
+        self.consol_peak_inertial_num = 0.0
+        self.shear_peak_inertial_num = 0.0
+        self.shear_s3_samples: list[float] = []
+        self.Lx0 = self.Ly0 = self.Lz0 = None
+        self.prev_L = (self.box_length, self.box_length, self.box_length)
+        self.total_solid_volume = float(np.sum((4.0 / 3.0) * math.pi * (self.radii_target**3)))
+        self.step2_positions: np.ndarray | None = None
+        self.kern = _PeriodicSphereFastKernel()
+
+    def RunExpansionAnd5kPa(self) -> None:
+        half_L = 0.5 * self.box_length
+        f_s = self.mu_mat if self.frictional_prep else 0.0
+        f_r = self.mu_r_mat if self.frictional_prep else 0.0
+
+        # Step 2: In-memory 5-stage radius expansion (0.6, 0.7, 0.8, 0.9 -> 100 steps; 1.0 -> 500 steps)
+        for idx, scale in enumerate((0.6, 0.7, 0.8, 0.9, 1.0)):
+            rad_scaled = np.ascontiguousarray(self.radii_target * scale, dtype=np.float64)
+            n_exp_steps = 500 if scale >= 1.0 else 100
+            if idx == 0:
+                self.kern.InitializeParticles(
+                    self.positions_init,
+                    rad_scaled,
+                    -half_L, -half_L, -half_L,
+                    half_L, half_L, half_L,
+                    dt=self.dt,
+                    rho=self.rho_grain,
+                    young=self.young,
+                    poisson=self.poisson,
+                    restitution=self.restitution,
+                    mu_static=f_s,
+                    mu_dynamic=f_s,
+                    friction_decay=self.friction_decay,
+                    mu_rolling=f_r,
+                    n_step_search=5,
+                    search_tol=self.search_tolerance,
+                    verlet_skin=self.verlet_skin,
+                )
+            else:
+                self.kern.ResetStageFromCurrentPositions(rad_scaled, 5, f_s, f_s, f_r)
+            self.kern.ConfigureServo(servo_mode=self.SERVO_NONE, target_sx=0.0, target_sy=0.0, target_sz=0.0)
+            self.kern.ConfigureStepHooks(phase_tag=self.PHASE_EXPANSION, purge_every=10)
+            self.kern.AdvanceSteps(n_exp_steps, reset_contacts_on_last_step=False)
+
+        self.step2_positions = self.kern.ExportPositions().copy()
+
+        # Step 3 initialization (continuous in-memory reset matching Full100AStage.Initialize)
+        self.kern.ResetStageFromCurrentPositions(
+            self.radii_target, self.neighbour_search_freq, f_s, f_s, f_r
+        )
+        self.kern.ConfigureServo(
+            servo_mode=self.SERVO_NONE,
+            target_sx=self.gen_stress,
+            target_sy=self.gen_stress,
+            target_sz=self.gen_stress,
+            beta=self.servo_beta,
+            n_step_servo=self.n_step_servo,
+            d50=self.d50,
+            v_max=self.v_max,
+            servo_i_max=self.servo_i_max,
+            servo_p_min=self.servo_p_min,
+            ref_box_length=self.ref_box_length,
+            frictional_prep=self.frictional_prep,
+            apply_affine=True,
+            triaxial_v_command=self.triaxial_v_command,
+            shear_servo_beta=self.shear_servo_beta,
+            shear_servo_ni=self.shear_servo_ni,
+            reset_integrators=True,
+        )
+        self.last_p_mean = 1.0e9
+        self.kern.ConfigureStepHooks(
+            phase_tag=self.PHASE_STEP3_RELAX,
+            mu_restore=self.mu_mat,
+            mu_r_restore=self.mu_r_mat,
+            last_p_mean=self.last_p_mean,
+            purge_every=0,
+        )
+        self.prev_L = (self.box_length, self.box_length, self.box_length)
+        self.RunLoop()
+
+    def _enable_aniso_servo(self, target_stress: float, reset_integrators: bool = False) -> None:
+        self.kern.ConfigureServo(
+            servo_mode=self.SERVO_ANISO_QS,
+            target_sx=target_stress,
+            target_sy=target_stress,
+            target_sz=target_stress,
+            beta=self.servo_beta,
+            n_step_servo=self.n_step_servo,
+            d50=self.d50,
+            v_max=self.v_max,
+            servo_i_max=self.servo_i_max,
+            servo_p_min=self.servo_p_min,
+            ref_box_length=self.ref_box_length,
+            frictional_prep=self.frictional_prep,
+            apply_affine=True,
+            triaxial_v_command=self.triaxial_v_command,
+            shear_servo_beta=self.shear_servo_beta,
+            shear_servo_ni=self.shear_servo_ni,
+            reset_integrators=reset_integrators,
+        )
+
+    def _save_snapshot(self, npz_path: Path, diag: dict, lx: float, ly: float, lz: float) -> None:
+        snap = self.kern.ExportSnapshot()
+        node_ids = np.arange(1, self.n_particles + 1, dtype=np.int64)
+        np.savez_compressed(
+            npz_path,
+            node_ids=node_ids,
+            positions=snap["positions"],
+            radii=snap["radii"],
+            contact_pairs=snap["contact_pairs"],
+            contact_forces=snap["contact_forces"],
+            box_min=np.asarray(diag["box_min"], dtype=float),
+            box_max=np.asarray(diag["box_max"], dtype=float),
+            box_size=np.array([lx, ly, lz], dtype=float),
+            stress_tensor=np.asarray(diag["stress"], dtype=float),
+        )
+
+    def RunLoop(self) -> None:
+        self.stop_run = False
+        while not self.stop_run:
+            self.kern.AdvanceSteps(self.check_freq, reset_contacts_on_last_step=True)
+            diag = self.kern.ComputeDiagnostics()
+            sim_time = float(diag["sim_time"])
+            if sim_time > self.final_time:
+                break
+
+            bmin = diag["box_min"]
+            bmax = diag["box_max"]
+            lx = float(bmax[0] - bmin[0])
+            ly = float(bmax[1] - bmin[1])
+            lz = float(bmax[2] - bmin[2])
+            alpha_now = float(self.total_solid_volume / (lx * ly * lz))
+            st = diag["stress"]
+            sxx, syy, szz = float(st[0][0]), float(st[1][1]), float(st[2][2])
+            p_mean = float(diag["p_mean"])
+            self.last_p_mean = p_mean
+            mcn = float(diag["Z"])
+            ke_norm = float(diag["ke_norm"])
+            f_ub = float(diag["f_ub"])
+            m_ub = float(diag["m_ub"])
+
+            dt_win = self.check_freq * self.dt
+            eps_dot_max = max(
+                abs(lx - self.prev_L[0]) / max(self.prev_L[0], 1e-12),
+                abs(ly - self.prev_L[1]) / max(self.prev_L[1], 1e-12),
+                abs(lz - self.prev_L[2]) / max(self.prev_L[2], 1e-12),
+            ) / max(dt_win, 1e-15)
+            self.prev_L = (lx, ly, lz)
+            i_num = eps_dot_max * self.d50 * math.sqrt(self.rho_grain / max(abs(p_mean), 1.0))
+
+            # --- PHASE 3: Step 3 Stress Balance ---
+            if self.phase == "step3_relax":
+                with open("stress_tensor_0.txt", "a") as sf:
+                    sf.write(
+                        f"{sim_time:.9g} {p_mean:.4f} {alpha_now:.8f} {sxx:.4f} {syy:.4f} {szz:.4f} {mcn:.5f} {f_ub:.6g}\n"
+                    )
+                if (alpha_now - self.alpha_target) > self.alpha_tol and not self.is_last_try:
+                    self.gen_status = "rejected_density_high_step3"
+                    self.stop_run = True
+                    return
+
+                if p_mean < self.gen_stress:
+                    if self.step3_restore_state is None:
+                        self.step3_restore_state = {
+                            "sim_time": sim_time,
+                            "mean_stress": p_mean,
+                            "alpha_cell": alpha_now,
+                            "f_ub_cell": f_ub,
+                        }
+                    self.kern.SetFriction(self.mu_mat, self.mu_mat, self.mu_r_mat)
+                    if f_ub <= 0.01 or p_mean < self.gen_stress_tol:
+                        self.servo_start_state = {
+                            "sim_time": sim_time,
+                            "mean_stress": p_mean,
+                            "alpha_cell": alpha_now,
+                            "f_ub_cell": f_ub,
+                        }
+                        self.measured_stress_list.clear()
+                        self.phase = "step4_servo"
+                        self._enable_aniso_servo(self.gen_stress, reset_integrators=False)
+                        self.kern.ConfigureStepHooks(
+                            phase_tag=self.PHASE_STEP4_SERVO,
+                            zero_friction_phase=False,
+                            zero_friction_counter=0,
+                            mu_restore=self.mu_mat,
+                            mu_r_restore=self.mu_r_mat,
+                        )
+                        print(f"[Step 3 -> Step 4] p={p_mean:.1f} Pa alpha={alpha_now:.6f} f_ub={f_ub:.4g}", flush=True)
+                    else:
+                        self.kern.ConfigureStepHooks(
+                            phase_tag=self.PHASE_STEP3_RELAX,
+                            mu_restore=self.mu_mat,
+                            mu_r_restore=self.mu_r_mat,
+                            last_p_mean=self.last_p_mean,
+                        )
+                elif f_ub <= 0.01:
+                    if m_ub <= 0.01:
+                        if p_mean > self.gen_stress and not self.is_last_try:
+                            self.gen_status = "rejected_stress_high_step3"
+                            self.stop_run = True
+                            return
+                        self.kern.SetFriction(self.mu_mat, self.mu_mat, self.mu_r_mat)
+                        self.measured_stress_list.clear()
+                        self.phase = "step4_servo"
+                        self._enable_aniso_servo(self.gen_stress, reset_integrators=False)
+                        self.kern.ConfigureStepHooks(
+                            phase_tag=self.PHASE_STEP4_SERVO,
+                            zero_friction_phase=False,
+                            zero_friction_counter=0,
+                            mu_restore=self.mu_mat,
+                            mu_r_restore=self.mu_r_mat,
+                        )
+                    else:
+                        self.kern.ZeroVelocities()
+                        self.kern.ConfigureStepHooks(
+                            phase_tag=self.PHASE_STEP3_RELAX,
+                            mu_restore=self.mu_mat,
+                            mu_r_restore=self.mu_r_mat,
+                            last_p_mean=self.last_p_mean,
+                        )
+                else:
+                    self.kern.ZeroVelocities()
+                    self.kern.ConfigureStepHooks(
+                        phase_tag=self.PHASE_STEP3_RELAX,
+                        mu_restore=self.mu_mat,
+                        mu_r_restore=self.mu_r_mat,
+                        last_p_mean=self.last_p_mean,
+                    )
+                continue
+
+            # --- PHASE 4: Step 4 Two-Phase Affine Servo at 5 kPa ---
+            if self.phase == "step4_servo":
+                if diag["zero_friction_phase"]:
+                    continue
+                with open("stress_tensor_1.txt", "a") as sf:
+                    sf.write(
+                        f"{sim_time:.9g} {p_mean:.4f} {alpha_now:.8f} {sxx:.4f} {syy:.4f} {szz:.4f} {mcn:.5f} {f_ub:.6g}\n"
+                    )
+                self.measured_stress_list.append(p_mean)
+
+                if len(self.measured_stress_list) >= 5:
+                    mad = float(np.mean([abs(x - self.gen_stress) for x in self.measured_stress_list[-5:]]))
+                    max_comp_err = max(
+                        abs(sxx - self.gen_stress), abs(syy - self.gen_stress), abs(szz - self.gen_stress)
+                    )
+                    if (
+                        mad <= self.gen_stress_tol
+                        and max_comp_err <= self.gen_stress_tol
+                        and abs(p_mean - self.gen_stress) <= self.gen_stress_tol
+                    ):
+                        if f_ub <= 0.01 and ke_norm <= 1e-6 and m_ub <= 0.01:
+                            if (
+                                self.allow_phase_b
+                                and (self.alpha_target - alpha_now) > self.alpha_tol
+                                and self.phase_b_cycles < 1000
+                            ):
+                                self.kern.SetFriction(0.0, 0.0, -1.0)
+                                self.kern.ConfigureStepHooks(
+                                    phase_tag=self.PHASE_STEP4_SERVO,
+                                    zero_friction_phase=True,
+                                    zero_friction_counter=0,
+                                    mu_restore=self.mu_mat,
+                                    mu_r_restore=self.mu_r_mat,
+                                )
+                                self.measured_stress_list.clear()
+                                self.phase_b_cycles += 1
+                            else:
+                                if abs(alpha_now - self.alpha_target) <= self.alpha_tol:
+                                    self.gen_status = "accepted"
+                                elif (alpha_now - self.alpha_target) > self.alpha_tol:
+                                    self.gen_status = "overshoot_equilibrated"
+                                elif not self.allow_phase_b:
+                                    self.gen_status = "frictional_floor_equilibrated"
+                                else:
+                                    self.gen_status = "cycle_cap_equilibrated"
+                                self.final_5kpa_alpha = alpha_now
+                                if self.step2_positions is not None:
+                                    write_mdpa(self.trial_dir / "inletPGDEM.mdpa", self.step2_positions, self.radii_target)
+                                self._save_snapshot(Path("accepted_state.npz"), diag, lx, ly, lz)
+                                run_summary = {
+                                    "status": self.gen_status,
+                                    "prep_mode": "frictional_step2" if self.frictional_prep else "frictionless_step2",
+                                    "trial_index": self.trial_index,
+                                    "n_particles": self.n_particles,
+                                    "n_contacts": int(diag["n_contacts"]),
+                                    "alpha_cell": alpha_now,
+                                    "target_alpha": self.alpha_target,
+                                    "alpha_residual": alpha_now - self.alpha_target,
+                                    "void_ratio": (1.0 - alpha_now) / alpha_now,
+                                    "Dr_DEM_pct": 100.0 * (0.76 - (1.0 - alpha_now) / alpha_now) / 0.26,
+                                    "box_size": [lx, ly, lz],
+                                    "stress_tensor": [[float(st[i][j]) for j in range(3)] for i in range(3)],
+                                    "mean_stress": p_mean,
+                                    "f_ub_cell": f_ub,
+                                    "m_ub_cell": m_ub,
+                                    "normalized_kinetic_energy": ke_norm,
+                                    "mcn_global": mcn,
+                                    "phase_b_cycles": self.phase_b_cycles,
+                                    "step3_restore_state": self.step3_restore_state,
+                                    "servo_start_state": self.servo_start_state,
+                                    "servo_i_max": self.servo_i_max,
+                                    "servo_p_min_Pa": self.servo_p_min,
+                                    "step4_peak_inertial_number": float(diag["step4_peak_inertial_num"]),
+                                    "step4_qs_clamped_updates": int(diag["step4_qs_clamped"]),
+                                    "sim_time_5kPa": sim_time,
+                                    "wall_time_5kPa_sec": float(time.perf_counter() - self.wall_t0),
+                                }
+                                Path("run_summary.json").write_text(json.dumps(run_summary, indent=2) + "\n")
+                                print(
+                                    f"[5 kPa {self.gen_status.upper()}] trial={self.trial_index} alpha={alpha_now:.6f} "
+                                    f"p={p_mean:.1f} Pa Z={mcn:.4f} k={self.phase_b_cycles} "
+                                    f"wall={run_summary['wall_time_5kPa_sec']/60:.1f}m",
+                                    flush=True,
+                                )
+                                self.stop_run = True
+                continue
+
+            # --- PHASE 5: In-Memory Isotropic Consolidation 5 -> 100 kPa ---
+            if self.phase == "phase5_consol":
+                self.consol_peak_strain_rate = max(self.consol_peak_strain_rate, eps_dot_max)
+                self.consol_peak_inertial_num = max(self.consol_peak_inertial_num, i_num)
+                with open("consolidation_trace.txt", "a") as cf:
+                    cf.write(
+                        f"{sim_time:.9g} {alpha_now:.8f} {p_mean:.2f} {sxx:.2f} {syy:.2f} {szz:.2f} "
+                        f"{f_ub:.6g} {ke_norm:.6g} {mcn:.5f} {i_num:.6g}\n"
+                    )
+                max_err = max(
+                    abs(sxx - self.consol_stress), abs(syy - self.consol_stress), abs(szz - self.consol_stress)
+                )
+                if max_err <= 500.0 and f_ub <= 0.01 and ke_norm <= 1e-6 and m_ub <= 0.01:
+                    self.Lx0, self.Ly0, self.Lz0 = lx, ly, lz
+                    e_c = (1.0 - alpha_now) / alpha_now
+                    dr_c = 100.0 * (0.76 - e_c) / 0.26
+                    consol_summary = {
+                        "alpha_cell": alpha_now,
+                        "void_ratio": e_c,
+                        "Dr_DEM_pct": dr_c,
+                        "mean_stress_Pa": p_mean,
+                        "stress_tensor": [[float(st[i][j]) for j in range(3)] for i in range(3)],
+                        "f_ub_cell": f_ub,
+                        "m_ub_cell": m_ub,
+                        "ke_norm": ke_norm,
+                        "Z_cell": mcn,
+                        "box_lengths_m": [lx, ly, lz],
+                        "peak_strain_rate_s_inv": self.consol_peak_strain_rate,
+                        "peak_inertial_number": self.consol_peak_inertial_num,
+                        "vmax_clamped_polls": int(diag["consol_vmax_clamped"]),
+                        "sim_time_s": sim_time,
+                        "wall_time_sec": float(time.perf_counter() - self.wall_t0),
+                    }
+                    Path("consolidation_summary.json").write_text(json.dumps(consol_summary, indent=2) + "\n")
+                    self._save_snapshot(Path("consolidated_state.npz"), diag, lx, ly, lz)
+                    print(
+                        f"[100 kPa CONSOLIDATED] alpha={alpha_now:.5f} e={e_c:.4f} Dr={dr_c:.2f}% "
+                        f"p={p_mean:.1f} Pa Z={mcn:.4f} I_peak={self.consol_peak_inertial_num:.3e} -> starting drained shear",
+                        flush=True,
+                    )
+                    self.phase = "phase6_shear"
+                    self.kern.ConfigureServo(
+                        servo_mode=self.SERVO_TRIAXIAL_PI,
+                        target_sx=self.consol_stress,
+                        target_sy=self.consol_stress,
+                        target_sz=self.consol_stress,
+                        beta=self.servo_beta,
+                        n_step_servo=self.n_step_servo,
+                        d50=self.d50,
+                        v_max=self.v_max,
+                        servo_i_max=self.servo_i_max,
+                        servo_p_min=self.servo_p_min,
+                        ref_box_length=self.ref_box_length,
+                        frictional_prep=self.frictional_prep,
+                        apply_affine=True,
+                        triaxial_v_command=self.triaxial_v_command,
+                        shear_servo_beta=self.shear_servo_beta,
+                        shear_servo_ni=self.shear_servo_ni,
+                        reset_integrators=True,
+                    )
+                    self.kern.ConfigureStepHooks(phase_tag=self.PHASE_SHEAR)
+                    with open("triaxial_curve.txt", "w") as tf:
+                        tf.write(
+                            "# time eps_a_eng eps_a_log eps_v_eng eps_v_log q_Pa p_Pa sxx syy szz Lx Ly Lz Z_cell I_num\n"
+                        )
+                continue
+
+            # --- PHASE 6: In-Memory Drained Periodic Triaxial Shear (0 -> 20.5%) ---
+            if self.phase == "phase6_shear":
+                self.shear_peak_inertial_num = max(self.shear_peak_inertial_num, i_num)
+                eps_a_eng = (self.Ly0 - ly) / self.Ly0
+                eps_a_log = -math.log(ly / self.Ly0)
+                v0 = self.Lx0 * self.Ly0 * self.Lz0
+                v_now = lx * ly * lz
+                eps_v_eng = (v0 - v_now) / v0
+                eps_v_log = -math.log(v_now / v0)
+                s3_pa = 0.5 * (sxx + szz)
+                q_pa = syy - s3_pa
+                if eps_a_eng >= 0.001:
+                    self.shear_s3_samples.append(s3_pa)
+                with open("triaxial_curve.txt", "a") as tf:
+                    tf.write(
+                        f"{sim_time:.9g} {eps_a_eng:.8f} {eps_a_log:.8f} {eps_v_eng:.8f} {eps_v_log:.8f} "
+                        f"{q_pa:.3f} {p_mean:.3f} {sxx:.3f} {syy:.3f} {szz:.3f} "
+                        f"{lx:.8f} {ly:.8f} {lz:.8f} {mcn:.5f} {i_num:.6g}\n"
+                    )
+                if eps_a_eng >= self.target_axial_strain:
+                    s3_arr = (
+                        np.array(self.shear_s3_samples, dtype=float)
+                        if self.shear_s3_samples
+                        else np.array([s3_pa], dtype=float)
+                    )
+                    triax_summary = {
+                        "terminal_eps_a_eng": eps_a_eng,
+                        "terminal_eps_v_eng": eps_v_eng,
+                        "terminal_q_Pa": q_pa,
+                        "terminal_p_Pa": p_mean,
+                        "terminal_s3_Pa": s3_pa,
+                        "s3_mean_Pa": float(np.mean(s3_arr)),
+                        "s3_min_Pa": float(np.min(s3_arr)),
+                        "s3_max_Pa": float(np.max(s3_arr)),
+                        "s3_max_abs_err_Pa": float(np.max(np.abs(s3_arr - self.consol_stress))),
+                        "shear_servo_beta": self.shear_servo_beta,
+                        "shear_servo_ni": self.shear_servo_ni,
+                        "terminal_Z_cell": mcn,
+                        "shear_peak_inertial_number": self.shear_peak_inertial_num,
+                        "triaxial_v_command": self.triaxial_v_command,
+                        "total_wall_time_sec": float(time.perf_counter() - self.wall_t0),
+                    }
+                    Path("triaxial_summary.json").write_text(json.dumps(triax_summary, indent=2) + "\n")
+                    print(
+                        f"[TRIAXIAL DONE] eps_a={100*eps_a_eng:.2f}% eps_v={100*eps_v_eng:.2f}% "
+                        f"q={q_pa/1000:.1f} kPa s3_mean={triax_summary['s3_mean_Pa']/1000:.3f} kPa "
+                        f"(max_err={triax_summary['s3_max_abs_err_Pa']:.1f} Pa) I_peak={self.shear_peak_inertial_num:.3e}",
+                        flush=True,
+                    )
+                    self.stop_run = True
+
+    def ContinueConsolidationAndShear(self) -> None:
+        self.phase = "phase5_consol"
+        self._enable_aniso_servo(self.consol_stress, reset_integrators=True)
+        self.kern.ConfigureStepHooks(phase_tag=self.PHASE_CONSOL)
+        print(
+            f"[CONTINUING IN-MEMORY] trial={self.trial_index} alpha_5kPa={self.final_5kpa_alpha:.6f} -> 100 kPa consolidation & shear",
+            flush=True,
+        )
+        self.RunLoop()
+
+    def Finalize(self) -> None:
+        self.step2_positions = None
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--work-dir", type=Path, required=True)
@@ -752,7 +1325,20 @@ def main():
     parser.add_argument("--no-frictional-fallback", action="store_true")
     parser.add_argument("--prior-pass1-summary", type=Path, default=None)
     parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument(
+        "--use-fast-kernel",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use SoA PeriodicSphereFastKernel + C++ periodic RSA (default: True when compiled).",
+    )
+    parser.add_argument(
+        "--verlet-skin",
+        type=float,
+        default=2.0e-6,
+        help="Exact Verlet skin in meters for PeriodicSphereFastKernel (0.0 disables skin).",
+    )
     args = parser.parse_args()
+    use_fast = bool(args.use_fast_kernel and _PeriodicSphereFastKernel is not None)
 
     Logger.GetDefaultOutput().SetSeverity(Logger.Severity.WARNING)
     args.work_dir = args.work_dir.resolve()
@@ -886,8 +1472,43 @@ def main():
         shutil.copyfile(args.work_dir / "ProjectParametersDEM.json", trial_dir / "ProjectParametersDEM.json")
         os.chdir(trial_dir)
 
-        pos, rad_target = seed_100a_particles(alpha_trial, box_length=float(args.box_length), rng=rng)
-        print(f"Seeded N={len(rad_target)} particles", flush=True)
+        pos, rad_target = seed_100a_particles(
+            alpha_trial,
+            box_length=float(args.box_length),
+            rng=rng,
+            use_cpp_rsa=use_fast,
+        )
+        print(f"Seeded N={len(rad_target)} particles (fast_kernel={use_fast})", flush=True)
+
+        if use_fast:
+            stage = FastKernel100AStage(
+                positions_init=pos,
+                radii_target=rad_target,
+                trial_dir=trial_dir,
+                box_length=float(args.box_length),
+                dt=2.0e-8,
+                final_time=10.0,
+                neighbour_search_freq=int(args.neighbour_search_freq),
+                search_tolerance=float(args.search_tolerance),
+                verlet_skin=float(args.verlet_skin),
+                alpha_target=args.alpha_target,
+                trial_index=trial_idx,
+                is_last_try=is_last,
+                mu_mat=args.mu,
+                mu_r_mat=args.mu_r,
+                triaxial_v_command=args.triaxial_v_command,
+                target_axial_strain=args.target_axial_strain,
+                shear_servo_beta=args.shear_servo_beta,
+                shear_servo_ni=args.shear_servo_ni,
+                servo_i_max=args.servo_i_max,
+                servo_p_min_Pa=args.servo_p_min,
+                rho_grain=args.rho,
+                frictional_prep=frictional_prep,
+                allow_phase_b=allow_phase_b,
+                wall_t0=gen_wall_t0,
+            )
+            stage.RunExpansionAnd5kPa()
+            return None, stage, trial_dir
 
         proj_exp = dict(proj_base)
         proj_exp["NeighbourSearchFrequency"] = 5
