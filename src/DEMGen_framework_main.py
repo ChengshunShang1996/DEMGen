@@ -13,8 +13,12 @@ import os
 import json
 import sys
 
-from tkinter import Tk
-from tkinter.filedialog import askopenfilename
+try:
+    from tkinter import Tk
+    from tkinter.filedialog import askopenfilename
+except ImportError:
+    Tk = None
+    askopenfilename = None
 
 sys.path.append(os.path.join(os.path.dirname(__file__), '..'))
 from src import *
@@ -158,7 +162,7 @@ class DEMGenMainFramework():
 if __name__ == "__main__":
     
     TestDEM = DEMGenMainFramework()
-    aim_path = 'C:\\Users\\10237\\Desktop\\DEMGen\\example\\test_improved_radius_expansion_with_servo_control_method\\ParametersDEMGen.json'
+    aim_path = sys.argv[1] if len(sys.argv) > 1 else 'C:\\Users\\10237\\Desktop\\DEMGen\\example\\test_improved_radius_expansion_with_servo_control_method\\ParametersDEMGen.json'
     TestDEM.Initilization(aim_path)
     TestDEM.GenerationRun()
     TestDEM.CharacterizationRun()

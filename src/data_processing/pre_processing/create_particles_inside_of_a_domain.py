@@ -162,7 +162,7 @@ class CreateParticlesInsideOfADomain():
                                 line = line.replace("0.01", str(self.tolerance_of_unbalanced_force))
                             if "self.tolerance_of_target_mean_stress =" in line:
                                 line = line.replace("100", str(self.tolerance_of_target_mean_stress))
-                            if "self.minimum_mean_stress =" in line:
+                            if "self.minimum_mean_confining_stress =" in line:
                                 line = line.replace("1000", str(self.minimum_mean_stress))
                             if "Initial_radius_scaling_factor =" in line:
                                 line = line.replace("0.5", str(self.radius_scale_multiplier))
