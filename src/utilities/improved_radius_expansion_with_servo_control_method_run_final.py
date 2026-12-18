@@ -179,6 +179,42 @@ class DEMAnalysisStageWithFlush(DEMAnalysisStage):
             v_qs = min(0.5 * n_servo * box_L[i] * eps_dot_qs, v_max_cfg)
             self.bounding_box_move_velocity[i] = float(np.clip(v_cmd, -v_qs, v_qs))
 
+    def CalculateBoundingBoxMoveVelocityIsotropic(self, measured_global_stress):
+        s_cfg = self.DEM_parameters["BoundingBoxServoLoadingSettings"]
+        servo_stress = s_cfg["BoundingBoxServoLoadingStress"].GetVector()
+        beta = s_cfg["BoundingBoxServoLoadingFactor"].GetDouble()
+        n_servo = s_cfg["BoundingBoxServoLoadingFrequency"].GetInt()
+        d50 = s_cfg["MeanParticleDiameterD50"].GetDouble()
+        young = s_cfg["ParticleYoungsModulus"].GetDouble()
+        v_max_cfg = s_cfg["BoundingBoxServoLoadingVelocityMax"].GetDouble()
+        dt = self.spheres_model_part.ProcessInfo.GetValue(DELTA_TIME)
+        rho = self.DEM_material_parameters["materials"][0]["Variables"]["PARTICLE_DENSITY"].GetDouble()
+
+        box_L = (
+            float(self.BoundingBoxMaxX_update - self.BoundingBoxMinX_update),
+            float(self.BoundingBoxMaxY_update - self.BoundingBoxMinY_update),
+            float(self.BoundingBoxMaxZ_update - self.BoundingBoxMinZ_update),
+        )
+        p_target = (
+            float(servo_stress[0])
+            + float(servo_stress[1])
+            + float(servo_stress[2])
+        ) / 3.0
+        p_meas = (
+            float(measured_global_stress[0][0])
+            + float(measured_global_stress[1][1])
+            + float(measured_global_stress[2][2])
+        ) / 3.0
+        p_eff = max(p_meas, float(self.minimum_mean_confining_stress))
+        eps_dot_qs = (self.servo_i_max / d50) * math.sqrt(p_eff / rho)
+        coeff = beta * d50 / (dt * young)
+
+        v_cmd = (p_target - p_meas) * coeff
+        v_qs = min(min(0.5 * n_servo * L_i * eps_dot_qs, v_max_cfg) for L_i in box_L)
+        v_clipped = float(np.clip(v_cmd, -v_qs, v_qs))
+        for i in range(3):
+            self.bounding_box_move_velocity[i] = v_clipped
+
     def ComputeTorqueUnbalancedRatio(self):
         n_nodes = self.spheres_model_part.NumberOfNodes()
         n_contacts = self.contact_model_part.NumberOfElements()
