@@ -17,7 +17,7 @@
     "BoundingBoxMoveOptionDetail"    : [1, 1, 1, 1, 1, 1],
     "BoundingBoxServoLoadingOption"    : false,
     "BoundingBoxServoLoadingSettings":{
-        "BoundingBoxServoLoadingType"      : "isotropic",
+        "BoundingBoxServoLoadingType"      : "anisotropic",
         "BoundingBoxServoLoadingStress"    : [5e3, 5e3, 5e3],
         "BoundingBoxServoLoadingFactor"    : 20,
         "BoundingBoxServoLoadingFrequency" : 10,
