@@ -150,6 +150,11 @@ class DEMAnalysisStageWithFlush(DEMAnalysisStage):
         self.wall_t0 = time.perf_counter()
 
     def CalculateBoundingBoxMoveVelocityAnisotropic(self, measured_global_stress):
+        """Per-axis servo update matching manuscript Algorithm 2 / Appendix C:
+        uses L_ref,servo = L_i (box_L[i]) and clips commanded face velocity to
+        v_qs = min(0.5 * n_servo * L_i * eps_dot_qs, v_max), enforcing the
+        active per-update strain bound Δε_lim under ceiling I_max.
+        """
         s_cfg = self.DEM_parameters["BoundingBoxServoLoadingSettings"]
         servo_stress = s_cfg["BoundingBoxServoLoadingStress"].GetVector()
         beta = s_cfg["BoundingBoxServoLoadingFactor"].GetDouble()
