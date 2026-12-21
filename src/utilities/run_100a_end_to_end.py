@@ -306,10 +306,14 @@ class Full100AStage(DEMAnalysisStage):
         )
 
     def CalculateBoundingBoxMoveVelocityAnisotropic(self, measured_global_stress):
-        """State-adaptive quasi-static inertial-number servo velocity selector:
-        caps |eps_dot_ii| <= (I_max / d50) * sqrt(max(p_mean, p_min) / rho) with I_max = 1e-3,
-        leaving near-equilibrium proportional relaxation (beta = 20) untouched while preventing
-        non-quasi-static wall-slam densification from unjammed clouds or across pressure jumps.
+        """State-adaptive quasi-static inertial-number servo velocity selector
+        (manuscript Algorithm 2 / Appendix C):
+        caps |eps_dot_ii| <= (I_max / d50) * sqrt(max(p_mean, p_min) / rho) with
+        configured ceiling I_max = 1e-3 (enforcing strain bound Δε_lim in velocity
+        units), uses L_ref,servo = self.ref_box_length, and applies Pass-2
+        conditional anti-windup with N_int = 250 and kappa_int = 0.5. Leaves
+        near-equilibrium proportional relaxation (beta = 20) untouched while
+        preventing non-quasi-static wall-slam densification.
         """
         s_cfg = self.DEM_parameters["BoundingBoxServoLoadingSettings"]
         servo_stress = s_cfg["BoundingBoxServoLoadingStress"].GetVector()
@@ -360,9 +364,11 @@ class Full100AStage(DEMAnalysisStage):
                 self.consol_vmax_clamped += 1
 
     def CalculateBoundingBoxMoveVelocityTriaxailLoading(self, measured_global_stress):
-        """Overdamped discrete-time PI lateral servo for Phase 6 drained triaxial shear.
-        Eliminates steady-state confining-stress droop on lateral axes (x, z) under continuous
-        axial compression while leaving Steps 1-5 IRESC generation/consolidation untouched.
+        """Overdamped discrete-time PI lateral servo for Phase 6 drained triaxial shear
+        (manuscript parameters beta_shear, N_int,shear = self.shear_servo_ni, and
+        L_ref,servo = self.ref_box_length). Eliminates steady-state confining-stress
+        droop on lateral axes (x, z) under continuous axial compression while leaving
+        Steps 1-5 IRESC generation/consolidation untouched.
         """
         s_cfg = self.DEM_parameters["BoundingBoxServoLoadingSettings"]
         servo_stress = s_cfg["BoundingBoxServoLoadingStress"].GetVector()

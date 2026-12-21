@@ -196,6 +196,24 @@ Generate particle packings of complex shapes using a Clone and Extraction method
 
 Please read this README.md for information.
 
+### Manuscript Notation Correspondence
+
+Python and JSON field names are kept unchanged for compatibility with archived study campaigns. The table below maps the harmonized symbols in the companion IRESC manuscript (and `iresc-lean`) to the corresponding identifiers in this repository:
+
+| Manuscript symbol | Meaning | `DEMGen` identifier / note |
+| :--- | :--- | :--- |
+| `I_max` | Configured quasi-static inertial-number ceiling | `servo_i_max` (default `1e-3`) |
+| `I_peak` | Observed peak inertial number during shear | Reported post-hoc (distinct from `I_max`) |
+| `Δε_lim` | Active per-update strain bound (formerly `a`) | Enforced in velocity units via `v_qs` |
+| `L_ref,RVE` | Window-size normalization length (`d_max`) | Used in packing characterization (`λ = L_Ω / L_ref,RVE`) |
+| `L_ref,servo` | Servo-gain reference length | `box_L[i]` (generic runner) / `ref_box_length` (`run_100a_end_to_end.py`) |
+| `N_cyc`, `n_exp` | Step-2 expansion cycle count & steps per cycle | Formerly `n`, `m` in manuscript (`iresc-lean`: `n_exp`, `m_exp`) |
+| `N_int`, `κ_int` | Pass-2 anti-windup integral divisor & clamp fraction | Hardcoded `250.0` and `0.5` in `run_100a_end_to_end.py` (formerly `N_I`, `κ_I`) |
+| `N_int,shear` | Triaxial lateral PI integral divisor | `shear_servo_ni` (formerly `N_I,shear`) |
+| `s_grid(X̄; λ)`, `s_loc(λ)` | Spatial mean spread & pooled within-location SD | Formerly `σ'_X̄` and data-estimated `σ_loc` |
+| `F_a(F)`, `F_a(F̄)`, `mean(F_a(F))` | Single-packing, ensemble-mean-tensor, & mean specimen fabric intensity | Formerly `F_a`, `F'_a`, and averaged `F_a` |
+| `ℓ`, `u` | Running & current Phase-A stress-poll indices | Formerly `r`, `s` in manuscript Eq. 13 and `MAD` formula |
+
 ## How to Contribute
 
 Please check the [contribution guidelines][contribute_link].
